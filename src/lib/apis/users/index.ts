@@ -745,6 +745,34 @@ export type UserUsageResponse = {
 		assistant_messages_with_usage: number;
 		coverage_ratio: number;
 	};
+	// Totals from the api_usage table, which is the only place that sees
+	// API-key traffic. Absent when the server predates that table.
+	api_usage?: {
+		requests: number;
+		input_tokens: number;
+		output_tokens: number;
+		cached_tokens: number;
+		total_tokens: number;
+		by_source: Record<
+			string,
+			{
+				requests: number;
+				input_tokens: number;
+				output_tokens: number;
+				cached_tokens: number;
+				total_tokens: number;
+			}
+		>;
+		daily: Array<{
+			date: string;
+			requests: number;
+			input_tokens: number;
+			output_tokens: number;
+			cached_tokens: number;
+			total_tokens: number;
+			by_source: Record<string, { requests: number; total_tokens: number }>;
+		}>;
+	} | null;
 };
 
 export const getUserUsage = async (

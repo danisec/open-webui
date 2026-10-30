@@ -1,5 +1,127 @@
 # Usage token: periode harian, mingguan, bulanan
 
+## Ringkasan
+
+`Settings → Usage` mengandalkan tabel `chat_message`, yang **hanya mencatat
+percakapan lewat UI chat**. Pemakaian lewat API key Open WebUI (OpenCode,
+Cline, curl) tidak pernah menyentuh middleware chat, sehingga tidak tercatat
+di mana pun.
+
+Diukur pada 30 Okt 2026: satu request lewat `/api/chat/completions` dengan API
+key mengembalikan `total_tokens: 3503`, dan **nol baris berubah di seluruh
+tabel**. `last_used_at` pada `api_key` pun tetap `None`.
+
+Karena itu ditambahkan tabel `api_usage` yang mencatat setiap panggilan model
+yang selesai, dari kedua jalur masuk.
+
+## Dua jalur, satu tabel
+
+```
+Browser (chat UI)
+   └─ middleware ──> chat_message  (sudah ada, tidak diubah)
+                  └─> api_usage    (backfill, source='chat')
+
+OpenCode / API key
+   └─ /api/chat/completions ──> api_usage  (source='api')  ← BARU
+```
+
+`api_usage` adalah satu-satunya tempat yang bisa menjawab "berapa token yang
+dipakai akun ini", karena `chat_message` tidak pernah melihat jalur API key.
+
+## Kenapa tabel baru, bukan `chat_message`
+
+`chat_message.chat_id` adalah foreign key ke `chat`. Klien API tidak punya chat.
+Memaksakan satu baris berarti membuat chat sekali-pakai — persis polusi yang
+sudah dibereskan saat automation dipindah ke systemd timer.
+
+## Cara `source` ditentukan
+
+`utils/chat.py` memanggil `generate_chat_completion()` yang sama dengan jalur
+API key. Tanpa pembeda, chat UI akan tercatat **dua kali**: sekali di
+`chat_message`, sekali di `api_usage`.
+
+Pembedanya ditanam di `get_current_user_by_api_key()`:
+
+```python
+request.state.auth_type = 'api_key'
+```
+
+`generate_chat_completion()` hanya mencatat bila penanda itu ada. Jadi:
+
+| Pemanggil | `auth_type` | Dicatat di `api_usage` |
+|---|---|---|
+| Chat UI (via `utils/chat.py`) | tidak diset | tidak (sudah di `chat_message`) |
+| API key | `'api_key'` | ya, `source='api'` |
+| Task/automation internal | tidak diset | tidak |
+
+## Streaming
+
+Provider mengirim `usage` di chunk terakhir, dan hanya bila diminta. Untuk
+streaming, respons dibungkus `_stream_and_record()`:
+
+- chunk diteruskan **byte-identik** ke klien
+- setiap baris `data:` dipindai untuk objek `usage`
+- pencatatan terjadi di `finally`, jadi klien yang memutus koneksi tetap
+  membukukan token yang sudah ditagih provider
+
+## Backfill
+
+Migrasi menyalin riwayat dari `chat_message` ke `api_usage` dengan
+`source='chat'`. Tanpa ini panel akan tampak **kehilangan 126 juta token** saat
+deploy, karena tabel baru mulai kosong sementara tiga tahun riwayat ada di
+`chat_message`.
+
+Baris dengan `usage` berisi teks `null` dilewati, karena tidak punya token dan
+hanya akan menggelembungkan jumlah request.
+
+Diverifikasi pada salinan DB produksi: **282 baris, 126.160.143 token** —
+identik dengan baseline `chat_message`.
+
+## Jebakan yang ditemukan saat membangun ini
+
+### 1. Bentrok ID revisi Alembic
+
+Revisi pertama memakai `a1b2c3d4e5f6`, yang **sudah dipakai** migrasi lain.
+Akibatnya Alembic melaporkan:
+
+```
+CommandError: Cycle is detected in revisions (...)
+```
+
+dan container **gagal start sama sekali** — bukan gagal migrasi, tapi gagal
+boot. ID diganti `b3c4d5e6f7a8`, dan sekarang ada
+`test_migration_graph.py` yang menolak ID duplikat, head ganda, rantai
+melingkar, dan `down_revision` menggantung.
+
+### 2. Kolom `usage` berisi teks `null`
+
+Sudah didokumentasikan di bagian periode: `usage IS NOT NULL` benar untuk 5.241
+baris yang tidak punya token. Semua query harus memeriksa keberadaan field
+token, bukan keberadaan kolom.
+
+## Verifikasi
+
+| Lapis | Hasil |
+|---|---|
+| Unit test | 53 lolos (26 periode + 21 recorder + 6 graf migrasi) |
+| Migrasi pada salinan DB | tabel + indeks terbentuk, backfill identik |
+| Backfill | 282 baris, 126.160.143 token, cocok baseline |
+| E2E API key | request tercatat `source='api'` dengan token provider |
+| Type check frontend | bersih pada file yang diubah |
+
+## Angka hasil
+
+Setelah patch, panel menampilkan pemisahan per entry point:
+
+```
+By entry point
+  Chat      126.160.143  (282)
+  API key     ...        (...)
+```
+
+Angka `API key` inilah yang sebelumnya **tidak ada sama sekali** — bukan salah
+hitung, tapi tidak pernah dicatat.
+
 ## Masalah
 
 Panel `Settings → Usage` menampilkan satu angka bernama **Lifetime tokens**, tapi

@@ -557,6 +557,13 @@ async def get_current_user_by_api_key(request, api_key: str):
             current_span.set_attribute('client.user.role', user.role)
             current_span.set_attribute('client.auth.type', 'api_key')
 
+    # Mark the request as API-key traffic so usage recording can label the source
+    # correctly. Without this, a call made through the chat UI (which reaches the
+    # same proxy route via utils/chat.py) is indistinguishable from a third-party
+    # API client, and the chat path would be counted twice: once in chat_message
+    # and once here.
+    request.state.auth_type = 'api_key'
+
     await Users.update_last_active_by_id(user.id)
     return user
 

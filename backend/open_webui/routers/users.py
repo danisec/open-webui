@@ -15,6 +15,7 @@ from open_webui.events import EVENTS, publish_event
 from open_webui.env import ENABLE_PROFILE_IMAGE_URL_FORWARDING, PROFILE_IMAGE_ALLOWED_MIME_TYPES, STATIC_DIR
 from open_webui.internal.db import get_async_session
 from open_webui.models.auths import Auths
+from open_webui.models.api_usage import ApiUsage
 from open_webui.models.config import Config
 from open_webui.models.chat_messages import ChatMessages
 from open_webui.models.chats import Chats
@@ -390,6 +391,34 @@ class UserUsageCoverage(BaseModel):
     coverage_ratio: float = 0
 
 
+class UserUsageSourceSplit(BaseModel):
+    """Totals per entry point, so API-key spend is visible next to chat spend."""
+
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+
+
+class UserUsageApiUsage(BaseModel):
+    """Totals from the api_usage table, which sees both entry points.
+
+    `by_source` is the point: 'chat' rows are backfilled from chat_message and
+    'api' rows come from the OpenAI-compatible route, which previously recorded
+    nothing at all.
+    """
+
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+    by_source: dict[str, UserUsageSourceSplit] = {}
+    # Per-day rows, same split, for the period cards.
+    daily: list[dict] = []
+
+
 class UserUsageResponse(BaseModel):
     totals: UserUsageTotals
     heatmap: list[UserUsageHeatmapEntry]
@@ -402,6 +431,7 @@ class UserUsageResponse(BaseModel):
     buckets: UserUsageBuckets = UserUsageBuckets()
     cache: UserUsageCacheStats = UserUsageCacheStats()
     coverage: UserUsageCoverage = UserUsageCoverage()
+    api_usage: Optional[UserUsageApiUsage] = None
 
 
 def _week_start(date: datetime) -> datetime:
@@ -912,6 +942,29 @@ async def get_user_usage_by_session_user(
     )
     first_message_at = await ChatMessages.get_user_first_message_created_at(user.id, db=db)
 
+    # api_usage is the only table that sees API-key traffic. It is read in its
+    # own try/except because a deployment whose migration has not run yet must
+    # still serve the panel from chat_message rather than return a 500.
+    api_usage_summary = None
+    try:
+        api_totals = await ApiUsage.get_user_totals(user.id, db=db)
+        api_daily = await ApiUsage.get_user_daily(
+            user.id, period_start, period_end, timezone=user.timezone or 'UTC', db=db
+        )
+        api_usage_summary = UserUsageApiUsage(
+            requests=api_totals['requests'],
+            input_tokens=api_totals['input_tokens'],
+            output_tokens=api_totals['output_tokens'],
+            cached_tokens=api_totals['cached_tokens'],
+            total_tokens=api_totals['total_tokens'],
+            by_source={
+                src: UserUsageSourceSplit(**values) for src, values in api_totals['by_source'].items()
+            },
+            daily=api_daily,
+        )
+    except Exception as exc:
+        log.warning(f'api_usage unavailable, falling back to chat_message only: {exc}')
+
     streaks = _calculate_streaks(heatmap)
     total_messages = period_summary.get('messages', 0)
     total_chats = chat_stats.get('total_chats', 0)
@@ -968,6 +1021,7 @@ async def get_user_usage_by_session_user(
             if period_summary.get('assistant_messages')
             else 0,
         ),
+        api_usage=api_usage_summary,
     )
 
 

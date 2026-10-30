@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import time
 from typing import Any, Optional
 from urllib.parse import quote, urlparse
 
@@ -61,6 +62,7 @@ from open_webui.utils.session_pool import (
     get_session,
     stream_wrapper,
 )
+from open_webui.utils.usage_recorder import UsageCollector, record_failure, record_usage
 from open_webui.utils.proxy_config import (
     ProxyConfigError,
     describe_proxy,
@@ -1562,6 +1564,46 @@ def convert_responses_result(response: dict) -> dict:
     }
 
 
+async def _stream_and_record(
+    response,
+    *,
+    user_id: str,
+    source: Optional[str],
+    model_id: Optional[str],
+    provider: Optional[str],
+    endpoint: Optional[str],
+):
+    """Pass the upstream stream through unchanged while collecting usage.
+
+    The chunks are yielded exactly as received, so the client sees byte-identical
+    output. Usage is only read from SSE `data:` lines that carry a `usage` object,
+    which providers emit in the final chunk when the caller asked for it.
+
+    Recording happens in `finally` so a client disconnect still books the tokens
+    the provider already charged for. `source=None` means this call came from the
+    chat UI, whose usage is already stored in chat_message.
+    """
+    collector = UsageCollector()
+    try:
+        async for chunk in stream_wrapper(response):
+            try:
+                collector.feed(chunk)
+            except Exception as exc:  # never break the stream over accounting
+                log.debug(f'usage scan skipped: {exc}')
+            yield chunk
+    finally:
+        if source:
+            await record_usage(
+                user_id=user_id,
+                source=source,
+                model_id=model_id,
+                usage=collector.usage,
+                provider=provider,
+                endpoint=endpoint,
+                latency_ms=collector.latency_ms(),
+            )
+
+
 @router.post('/chat/completions')
 async def generate_chat_completion(
     request: Request,
@@ -1584,6 +1626,12 @@ async def generate_chat_completion(
     if BYPASS_MODEL_ACCESS_CONTROL:
         bypass_filter = True
     bypass_system_prompt = getattr(request.state, 'bypass_system_prompt', False)
+
+    # Only API-key traffic is recorded here. The chat UI reaches this same
+    # function through utils/chat.py and its usage already lands in
+    # chat_message; recording it twice would double every figure in the panel.
+    # `auth_type` is set by get_current_user_by_api_key().
+    usage_source = 'api' if getattr(request.state, 'auth_type', None) == 'api_key' else None
 
     idx = 0
 
@@ -1732,6 +1780,7 @@ async def generate_chat_completion(
     r = None
     streaming = False
     response = None
+    _started_at = time.time()
 
     proxy = connection_proxy(api_config)
     try:
@@ -1793,7 +1842,14 @@ async def generate_chat_completion(
 
             streaming = True
             return StreamingResponse(
-                stream_wrapper(r),
+                _stream_and_record(
+                    r,
+                    user_id=user.id,
+                    source=usage_source,
+                    model_id=model_id,
+                    provider=api_config.get('provider') or url,
+                    endpoint='chat/completions' if not is_responses else 'responses',
+                ),
                 status_code=r.status,
                 headers=_clean_proxy_headers(r.headers),
             )
@@ -1825,9 +1881,36 @@ async def generate_chat_completion(
             if is_responses and isinstance(response, dict):
                 response = convert_responses_result(response)
 
+            # Record usage for the API path only. The chat UI already persists
+            # its own usage in chat_message; this is what makes an API-key call
+            # visible at all, since it never touches the chat middleware.
+            if usage_source:
+                await record_usage(
+                    user_id=user.id,
+                    source=usage_source,
+                    model_id=model_id,
+                    usage=response.get('usage') if isinstance(response, dict) else None,
+                    provider=api_config.get('provider') or url,
+                    endpoint='chat/completions' if not is_responses else 'responses',
+                    latency_ms=int((time.time() - _started_at) * 1000) if _started_at else None,
+                )
+
             return response
     except Exception as e:
         log.exception(e)
+
+        # Book the failure too: a request that errored still consumed a
+        # connection attempt and is worth seeing next to the successes.
+        if usage_source:
+            await record_failure(
+                user_id=user.id,
+                source=usage_source,
+                model_id=model_id,
+                error=f'{type(e).__name__}: {e}'[:500],
+                provider=api_config.get('provider') or url,
+                endpoint='chat/completions' if not is_responses else 'responses',
+                latency_ms=int((time.time() - _started_at) * 1000) if _started_at else None,
+            )
 
         raise HTTPException(
             status_code=r.status if r else 500,

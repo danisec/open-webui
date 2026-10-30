@@ -183,6 +183,38 @@
 	$: activePeriod = periodBuckets(period);
 	$: periodTotals = activePeriod ? sumBuckets(activePeriod) : null;
 
+	/**
+	 * Split of API-key traffic vs chat traffic for the selected period.
+	 *
+	 * This is the figure the panel could not show before: an API-key call never
+	 * reached the chat middleware, so it existed only in this table. Days are
+	 * summed from api_usage.daily, which carries the per-source breakdown.
+	 */
+	const sourceSplit = (key: PeriodKey) => {
+		const rows = usage?.api_usage?.daily;
+		if (!rows?.length) return null;
+		const slice =
+			key === 'today'
+				? rows.slice(-1)
+				: key === 'week'
+					? rows.slice(-7)
+					: key === 'month'
+						? rows.slice(-30)
+						: rows;
+		const acc: Record<string, { requests: number; total_tokens: number }> = {};
+		for (const row of slice) {
+			for (const [src, v] of Object.entries(row.by_source ?? {})) {
+				const bucket = acc[src] ?? { requests: 0, total_tokens: 0 };
+				bucket.requests += v.requests ?? 0;
+				bucket.total_tokens += v.total_tokens ?? 0;
+				acc[src] = bucket;
+			}
+		}
+		return Object.keys(acc).length ? acc : null;
+	};
+
+	$: sourceTotals = sourceSplit(period);
+
 	const formatDate = (timestamp: number | null | undefined) => {
 		if (!timestamp) return null;
 		return new Date(timestamp * 1000).toLocaleDateString($i18n.language, {
@@ -400,6 +432,29 @@
 						<div class="mt-2 text-[0.6875rem] text-gray-400 dark:text-gray-600">
 							{$i18n.t('Cached tokens are part of the input, not extra')}:
 							{formatNumber(usage.cache.cached_tokens)}
+						</div>
+					{/if}
+
+					{#if sourceTotals}
+						<div class="mt-3 border-t border-gray-100 pt-3 dark:border-gray-800">
+							<div class="mb-1.5 text-[0.6875rem] text-gray-400 dark:text-gray-600">
+								{$i18n.t('By entry point')}
+							</div>
+							<div class="flex flex-wrap gap-x-6 gap-y-1 text-[0.6875rem]">
+								{#each Object.entries(sourceTotals) as [src, v]}
+									<div class="flex items-baseline gap-1.5">
+										<span class="text-gray-500 dark:text-gray-400">
+											{src === 'api' ? $i18n.t('API key') : $i18n.t('Chat')}
+										</span>
+										<span class="font-medium text-gray-900 dark:text-white">
+											{formatNumber(v.total_tokens)}
+										</span>
+										<span class="text-gray-400 dark:text-gray-600">
+											({v.requests.toLocaleString()})
+										</span>
+									</div>
+								{/each}
+							</div>
 						</div>
 					{/if}
 				{/if}
