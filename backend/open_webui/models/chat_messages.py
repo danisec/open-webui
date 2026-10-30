@@ -808,7 +808,11 @@ class ChatMessageTable:
                     ChatMessage.chat_id,
                     ChatMessage.role,
                     ChatMessage.model_id,
-                    ChatMessage.usage.isnot(None).label('has_usage'),
+                    # NOT `usage IS NOT NULL`: legacy rows store the JSON literal
+                    # `null` as text, so that predicate is true for 5,241 rows
+                    # that carry no token data at all. Keying on a token field
+                    # is what actually distinguishes "has usage" from "has a
+                    # usage column holding nothing".
                     input_tokens.label('input_tokens'),
                     output_tokens.label('output_tokens'),
                     cached_tokens.label('cached_tokens'),
@@ -844,12 +848,13 @@ class ChatMessageTable:
                     entry['assistant_messages'] += 1
                     if row.model_id:
                         entry['models'][row.model_id] += 1
-                # Only assistant rows carry usage; a user row has no tokens.
-                if row.has_usage and row.role == 'assistant':
-                    entry['assistant_messages_with_usage'] += 1
-                    entry['input_tokens'] += int(row.input_tokens or 0)
-                    entry['output_tokens'] += int(row.output_tokens or 0)
-                    entry['cached_tokens'] += int(row.cached_tokens or 0)
+                    # A reply counts as "with usage" only when the provider
+                    # actually reported input tokens.
+                    if row.input_tokens is not None:
+                        entry['assistant_messages_with_usage'] += 1
+                        entry['input_tokens'] += int(row.input_tokens or 0)
+                        entry['output_tokens'] += int(row.output_tokens or 0)
+                        entry['cached_tokens'] += int(row.cached_tokens or 0)
 
             return [
                 {

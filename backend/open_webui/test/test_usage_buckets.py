@@ -227,3 +227,36 @@ def test_first_usage_timestamp_is_earliest_day_with_usage():
 def test_first_usage_timestamp_none_when_no_usage():
     rows = [day('2026-10-26', with_usage=0)]
     assert first_usage_ts(rows) is None
+
+
+# ── regression: the JSON-literal `null` trap ─────────────────────────────────
+def test_rows_without_token_data_are_not_counted_as_covered():
+    """Legacy rows store the JSON literal `null` in the usage column.
+
+    `usage IS NOT NULL` is therefore true for rows that carry no token data at
+    all, which made coverage read 100% on a database where only 7% of replies
+    had tokens. Coverage must key on a token field, not on column presence.
+    """
+    rows = [
+        day('2026-10-26', with_usage=0, inp=0, out=0, cached=0),  # usage = 'null'
+        day('2026-10-27', with_usage=2, inp=500, out=50, cached=100),
+    ]
+    assert messages_with_usage(rows) == 2
+    assert first_usage_ts(rows) is not None
+
+
+def test_coverage_ratio_reflects_real_share():
+    rows = [
+        day('2026-10-26', asst=10, with_usage=1),
+        day('2026-10-27', asst=10, with_usage=2),
+    ]
+    covered = messages_with_usage(rows)
+    total = sum(r['assistant_messages'] for r in rows)
+    assert covered == 3
+    assert round(covered / total * 100, 1) == 15.0
+
+
+def test_tokens_are_zero_when_no_row_has_usage():
+    rows = [day('2026-10-26', with_usage=0, inp=0, out=0)]
+    assert sum(r['input_tokens'] for r in rows) == 0
+    assert cache_stats(rows)['hit_ratio'] == 0

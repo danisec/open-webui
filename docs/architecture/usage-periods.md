@@ -127,3 +127,36 @@ Data token **tidak bisa dipulihkan** untuk pesan lama. Provider lama
 (`gpt-4o`, `text-davinci-002-render-sha`, `gpt-5`) tidak mengirim `usage` dalam
 responsnya, dan tidak ada estimasi fallback. Karena itu panel menampilkan
 cakupan secara eksplisit alih-alih menyajikan sebagian data sebagai total penuh.
+
+## Jebakan: kolom `usage` berisi teks `null`
+
+Ditemukan saat verifikasi produksi v44 pertama. Query yang tampak benar:
+
+```sql
+where usage is not null    -- 5.510 baris lolos
+```
+
+Tapi 5.241 di antaranya berisi **string JSON `null`**, bukan SQL NULL:
+
+```
+usage IS NOT NULL        : 5.510
+usage = 'null' (teks)    : 5.241
+punya input_tokens       :   269
+```
+
+Akibatnya `coverage_ratio` terbaca **100%** padahal hanya 7,3% balasan yang
+punya data token — angka yang justru menyesatkan, persis masalah yang fitur ini
+hendak memperbaiki.
+
+Perbaikannya: jangan pakai keberadaan kolom sebagai penanda, pakai keberadaan
+field token.
+
+```python
+# salah
+ChatMessage.usage.isnot(None).label('has_usage')
+# benar
+input_tokens.label('input_tokens')   # lalu cek `row.input_tokens is not None`
+```
+
+Ada test regresi yang mengunci perilaku ini (`test_rows_without_token_data_are_not_counted_as_covered`),
+karena bug ini tidak terlihat dari struktur kode — hanya muncul pada data nyata.
