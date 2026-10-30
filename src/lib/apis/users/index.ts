@@ -672,6 +672,20 @@ export type UserUsageHeatmapEntry = {
 	models: Record<string, number>;
 };
 
+export type UserUsageBucketEntry = {
+	key: string;
+	start_date: number;
+	end_date: number;
+	messages: number;
+	assistant_messages: number;
+	assistant_messages_with_usage: number;
+	chats: number;
+	input_tokens: number;
+	output_tokens: number;
+	cached_tokens: number;
+	total_tokens: number;
+};
+
 export type UserUsageResponse = {
 	totals: {
 		lifetime_tokens: number;
@@ -710,6 +724,26 @@ export type UserUsageResponse = {
 		start_date: number;
 		end_date: number;
 		days: number;
+	};
+	// Optional because a server that predates the period rollup omits them;
+	// the panel falls back to the heatmap-derived numbers in that case.
+	buckets?: {
+		daily: UserUsageBucketEntry[];
+		weekly: UserUsageBucketEntry[];
+		monthly: UserUsageBucketEntry[];
+	};
+	cache?: {
+		input_tokens: number;
+		cached_tokens: number;
+		hit_ratio: number;
+		tokens_saved: number;
+	};
+	coverage?: {
+		first_message_at: number | null;
+		first_usage_at: number | null;
+		assistant_messages: number;
+		assistant_messages_with_usage: number;
+		coverage_ratio: number;
 	};
 };
 

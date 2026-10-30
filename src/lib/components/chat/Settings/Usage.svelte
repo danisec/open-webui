@@ -4,6 +4,7 @@
 
 	import {
 		getUserUsage,
+		type UserUsageBucketEntry,
 		type UserUsageHeatmapEntry,
 		type UserUsageResponse
 	} from '$lib/apis/users';
@@ -20,10 +21,12 @@
 	type HeatmapMode = 'daily' | 'weekly' | 'cumulative';
 	type HeatmapCell = UserUsageHeatmapEntry | null;
 	type MonthLabel = { label: string; column: number; span: number };
+	type PeriodKey = 'today' | 'week' | 'month' | 'all';
 
 	let usage: UserUsageResponse | null = null;
 	let loading = true;
 	let heatmapMode: HeatmapMode = 'daily';
+	let period: PeriodKey = 'week';
 	let heatmapContainerWidth = 0;
 
 	const HEATMAP_MIN_CELL_PX = 8;
@@ -139,6 +142,54 @@
 			usage = null;
 		}
 		loading = false;
+	};
+
+	// Keep dynamically translated period labels visible to i18next-parser.
+	// $i18n.t('Today'); $i18n.t('This week'); $i18n.t('This month'); $i18n.t('All time');
+	const periodOptions: Array<{ value: PeriodKey; label: string }> = [
+		{ value: 'today', label: 'Today' },
+		{ value: 'week', label: 'This week' },
+		{ value: 'month', label: 'This month' },
+		{ value: 'all', label: 'All time' }
+	];
+
+	/**
+	 * Buckets for the selected period, or null when the server predates the
+	 * rollup. Returning null (rather than an empty array) lets the template tell
+	 * "no data" apart from "feature missing" and hide the cards instead of
+	 * rendering zeros that look like a real measurement.
+	 */
+	const periodBuckets = (key: PeriodKey) => {
+		const b = usage?.buckets;
+		if (!b) return null;
+		if (key === 'today') return b.daily.slice(-1);
+		if (key === 'week') return b.weekly.slice(-1);
+		if (key === 'month') return b.monthly.slice(-1);
+		return b.monthly;
+	};
+
+	const sumBuckets = (rows: UserUsageBucketEntry[]) => {
+		const acc = { input_tokens: 0, output_tokens: 0, cached_tokens: 0, total_tokens: 0, messages: 0 };
+		for (const row of rows) {
+			acc.input_tokens += row.input_tokens ?? 0;
+			acc.output_tokens += row.output_tokens ?? 0;
+			acc.cached_tokens += row.cached_tokens ?? 0;
+			acc.total_tokens += row.total_tokens ?? 0;
+			acc.messages += row.messages ?? 0;
+		}
+		return acc;
+	};
+
+	$: activePeriod = periodBuckets(period);
+	$: periodTotals = activePeriod ? sumBuckets(activePeriod) : null;
+
+	const formatDate = (timestamp: number | null | undefined) => {
+		if (!timestamp) return null;
+		return new Date(timestamp * 1000).toLocaleDateString($i18n.language, {
+			year: 'numeric',
+			month: 'short',
+			day: 'numeric'
+		});
 	};
 
 	const weekStart = (dateString: string) => {
@@ -291,13 +342,93 @@
 	{:else}
 		<div class="scrollbar-hover min-h-0 flex-1 overflow-y-auto pr-1.5">
 			<UserSettingSection title={$i18n.t('settings.personal.usage.sections.overview.title')} first>
-				<div class="grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-5">
+				{#if usage.buckets}
+					<div class="mb-3 flex flex-wrap items-center gap-2">
+						{#each periodOptions as option}
+							<button
+								type="button"
+								class="rounded-lg px-2.5 py-1 text-xs transition-colors {period === option.value
+									? 'bg-gray-100 font-medium text-gray-900 dark:bg-gray-800 dark:text-white'
+									: 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'}"
+								on:click={() => {
+									period = option.value;
+								}}
+							>
+								{$i18n.t(option.label)}
+							</button>
+						{/each}
+					</div>
+				{/if}
+
+				{#if periodTotals}
+					<div class="grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-4">
+						<div>
+							<div class="text-sm font-medium text-gray-900 dark:text-white">
+								{formatNumber(periodTotals.total_tokens)}
+							</div>
+							<div class="mt-0.5 text-[0.6875rem] text-gray-400 dark:text-gray-600">
+								{$i18n.t('Total tokens')}
+							</div>
+						</div>
+						<div>
+							<div class="text-sm font-medium text-gray-900 dark:text-white">
+								{formatNumber(periodTotals.input_tokens)}
+							</div>
+							<div class="mt-0.5 text-[0.6875rem] text-gray-400 dark:text-gray-600">
+								{$i18n.t('Input tokens')}
+							</div>
+						</div>
+						<div>
+							<div class="text-sm font-medium text-gray-900 dark:text-white">
+								{formatNumber(periodTotals.output_tokens)}
+							</div>
+							<div class="mt-0.5 text-[0.6875rem] text-gray-400 dark:text-gray-600">
+								{$i18n.t('Output tokens')}
+							</div>
+						</div>
+						<div>
+							<div class="text-sm font-medium text-gray-900 dark:text-white">
+								{usage.cache ? `${usage.cache.hit_ratio}%` : '—'}
+							</div>
+							<div class="mt-0.5 text-[0.6875rem] text-gray-400 dark:text-gray-600">
+								{$i18n.t('Cache hit rate')}
+							</div>
+						</div>
+					</div>
+
+					{#if usage.cache && usage.cache.cached_tokens > 0}
+						<div class="mt-2 text-[0.6875rem] text-gray-400 dark:text-gray-600">
+							{$i18n.t('Cached tokens are part of the input, not extra')}:
+							{formatNumber(usage.cache.cached_tokens)}
+						</div>
+					{/if}
+				{/if}
+
+				{#if usage.coverage?.coverage_ratio !== undefined && usage.coverage.coverage_ratio < 100}
+					<div
+						class="mt-3 rounded-lg bg-amber-50 px-2.5 py-2 text-[0.6875rem] text-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
+					>
+						{#if usage.coverage.first_usage_at}
+							{$i18n.t('Token data is only recorded since')}
+							{formatDate(usage.coverage.first_usage_at)} —
+							{usage.coverage.coverage_ratio}% {$i18n.t('of replies carry token counts')}.
+						{:else}
+							{$i18n.t('No token data recorded yet')}.
+						{/if}
+					</div>
+				{/if}
+
+				<div class="mt-3 grid grid-cols-2 gap-x-6 gap-y-3 md:grid-cols-5">
 					<div>
 						<div class="text-sm font-medium text-gray-900 dark:text-white">
 							{formatNumber(usage.totals.lifetime_tokens)}
 						</div>
 						<div class="mt-0.5 text-[0.6875rem] text-gray-400 dark:text-gray-600">
-							{$i18n.t('Lifetime tokens')}
+							{#if usage.coverage?.first_usage_at}
+								{$i18n.t('Total tokens (since)')} {formatDate(usage.coverage.first_usage_at)}
+							{:else}
+								{$i18n.t('Lifetime tokens')}
+							{/if}
 						</div>
 					</div>
 					<div>

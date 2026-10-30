@@ -70,21 +70,43 @@ def get_usage(data: dict) -> Optional[dict]:
 
 
 def _token_columns(dialect: str):
-    """Return (input_tokens, output_tokens) SQL column expressions.
+    """Return (input_tokens, output_tokens, cached_tokens) SQL column expressions.
 
     Falls back to OpenAI-style keys (prompt_tokens / completion_tokens)
     when the normalized keys are absent.
+
+    Cached tokens are reported inconsistently across providers: some put them in
+    `cached_tokens`, Anthropic-style APIs in `cache_read_input_tokens`, and some
+    nest them under `prompt_tokens_details.cached_tokens`. All three are read so
+    the cache hit ratio does not silently read zero for one provider.
+
+    IMPORTANT: cached tokens are a SUBSET of input tokens, not additional. A
+    provider may report prompt_tokens=100 with 80 cached and still bill
+    input_tokens=100. Summing cached on top of input would double count, so
+    callers must treat it as a ratio, never add it to the total.
     """
     if dialect == 'sqlite':
         extract = lambda key: cast(func.json_extract(ChatMessage.usage, f'$.{key}'), Integer)
+        nested_cached = cast(
+            func.json_extract(ChatMessage.usage, '$.prompt_tokens_details.cached_tokens'), Integer
+        )
     elif dialect == 'postgresql':
         extract = lambda key: cast(func.json_extract_path_text(ChatMessage.usage, key), Integer)
+        nested_cached = cast(
+            func.json_extract_path_text(ChatMessage.usage, 'prompt_tokens_details', 'cached_tokens'),
+            Integer,
+        )
     else:
         raise NotImplementedError(f'Unsupported dialect: {dialect}')
 
     return (
         func.coalesce(extract('input_tokens'), extract('prompt_tokens')),
         func.coalesce(extract('output_tokens'), extract('completion_tokens')),
+        func.coalesce(
+            extract('cached_tokens'),
+            extract('cache_read_input_tokens'),
+            nested_cached,
+        ),
     )
 
 
@@ -600,7 +622,7 @@ class ChatMessageTable:
             bind = await db.connection()
             dialect = bind.dialect.name
 
-            input_tokens, output_tokens = _token_columns(dialect)
+            input_tokens, output_tokens, _cached = _token_columns(dialect)
 
             stmt = select(
                 ChatMessage.model_id,
@@ -648,7 +670,7 @@ class ChatMessageTable:
             bind = await db.connection()
             dialect = bind.dialect.name
 
-            input_tokens, output_tokens = _token_columns(dialect)
+            input_tokens, output_tokens, _cached = _token_columns(dialect)
 
             stmt = select(
                 ChatMessage.user_id,
@@ -694,7 +716,7 @@ class ChatMessageTable:
         async with get_async_db_context(db) as db:
             bind = await db.connection()
             dialect = bind.dialect.name
-            input_tokens, output_tokens = _token_columns(dialect)
+            input_tokens, output_tokens, _cached = _token_columns(dialect)
 
             messages_stmt = select(ChatMessage.role, func.count(ChatMessage.id).label('count')).filter(
                 ChatMessage.user_id == user_id,
@@ -702,6 +724,7 @@ class ChatMessageTable:
             token_stmt = select(
                 func.coalesce(func.sum(input_tokens), 0).label('input_tokens'),
                 func.coalesce(func.sum(output_tokens), 0).label('output_tokens'),
+                func.coalesce(func.sum(_cached), 0).label('cached_tokens'),
             ).filter(
                 ChatMessage.user_id == user_id,
                 ChatMessage.role == 'assistant',
@@ -740,6 +763,7 @@ class ChatMessageTable:
 
             input_total = int(token_result.input_tokens or 0)
             output_total = int(token_result.output_tokens or 0)
+            cached_total = int(token_result.cached_tokens or 0)
 
             return {
                 'messages': sum(message_counts.values()),
@@ -747,10 +771,101 @@ class ChatMessageTable:
                 'assistant_messages': message_counts.get('assistant', 0),
                 'input_tokens': input_total,
                 'output_tokens': output_total,
+                'cached_tokens': cached_total,
                 'total_tokens': input_total + output_total,
                 'models_used': int(models_used),
                 'active_days': len(active_days),
             }
+
+    async def get_user_usage_buckets(
+        self,
+        user_id: str,
+        start_date: int,
+        end_date: int,
+        timezone: Optional[str] = None,
+        db: Optional[AsyncSession] = None,
+    ) -> list[dict]:
+        """Per-day usage with the token split kept intact.
+
+        `get_user_daily_usage` collapses every token into one `tokens` number,
+        which is enough for a heatmap but cannot answer "how much of this was
+        cache" or "input vs output". This returns the split so the router can
+        roll the same numbers up to week and month without a second query.
+
+        Days with no activity are omitted on purpose: the caller pads or
+        aggregates, and emitting 730 empty rows per granularity would triple the
+        payload for no information.
+        """
+        async with get_async_db_context(db) as db:
+            tz = _timezone(timezone)
+            bind = await db.connection()
+            dialect = bind.dialect.name
+            input_tokens, output_tokens, cached_tokens = _token_columns(dialect)
+
+            stmt = (
+                select(
+                    ChatMessage.created_at,
+                    ChatMessage.chat_id,
+                    ChatMessage.role,
+                    ChatMessage.model_id,
+                    ChatMessage.usage.isnot(None).label('has_usage'),
+                    input_tokens.label('input_tokens'),
+                    output_tokens.label('output_tokens'),
+                    cached_tokens.label('cached_tokens'),
+                )
+                .filter(
+                    ChatMessage.user_id == user_id,
+                    ChatMessage.created_at >= start_date,
+                    ChatMessage.created_at <= end_date,
+                )
+            )
+
+            result = await db.execute(stmt)
+            buckets: dict[str, dict] = {}
+            for row in result.all():
+                date = _date_key(row.created_at, tz)
+                entry = buckets.setdefault(
+                    date,
+                    {
+                        'date': date,
+                        'messages': 0,
+                        'assistant_messages': 0,
+                        'assistant_messages_with_usage': 0,
+                        'chat_ids': set(),
+                        'input_tokens': 0,
+                        'output_tokens': 0,
+                        'cached_tokens': 0,
+                        'models': Counter(),
+                    },
+                )
+                entry['messages'] += 1
+                entry['chat_ids'].add(row.chat_id)
+                if row.role == 'assistant':
+                    entry['assistant_messages'] += 1
+                    if row.model_id:
+                        entry['models'][row.model_id] += 1
+                # Only assistant rows carry usage; a user row has no tokens.
+                if row.has_usage and row.role == 'assistant':
+                    entry['assistant_messages_with_usage'] += 1
+                    entry['input_tokens'] += int(row.input_tokens or 0)
+                    entry['output_tokens'] += int(row.output_tokens or 0)
+                    entry['cached_tokens'] += int(row.cached_tokens or 0)
+
+            return [
+                {
+                    'date': item['date'],
+                    'messages': item['messages'],
+                    'assistant_messages': item['assistant_messages'],
+                    'assistant_messages_with_usage': item['assistant_messages_with_usage'],
+                    'chats': len(item['chat_ids']),
+                    'input_tokens': item['input_tokens'],
+                    'output_tokens': item['output_tokens'],
+                    'cached_tokens': item['cached_tokens'],
+                    'tokens': item['input_tokens'] + item['output_tokens'],
+                    'models': dict(item['models']),
+                }
+                for item in sorted(buckets.values(), key=lambda x: x['date'])
+            ]
 
     async def get_user_first_message_created_at(
         self,
@@ -779,7 +894,7 @@ class ChatMessageTable:
             tz = _timezone(timezone)
             bind = await db.connection()
             dialect = bind.dialect.name
-            input_tokens, output_tokens = _token_columns(dialect)
+            input_tokens, output_tokens, _cached = _token_columns(dialect)
 
             stmt = select(
                 ChatMessage.created_at,
@@ -852,7 +967,7 @@ class ChatMessageTable:
         async with get_async_db_context(db) as db:
             bind = await db.connection()
             dialect = bind.dialect.name
-            input_tokens, output_tokens = _token_columns(dialect)
+            input_tokens, output_tokens, _cached = _token_columns(dialect)
 
             stmt = (
                 select(

@@ -5,7 +5,7 @@ import io
 import logging
 import time
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -338,6 +338,58 @@ class UserUsagePeriod(BaseModel):
     days: int
 
 
+class UserUsageBucketEntry(BaseModel):
+    """One rollup bucket: a day, an ISO week or a calendar month."""
+
+    key: str
+    start_date: int
+    end_date: int
+    messages: int = 0
+    assistant_messages: int = 0
+    assistant_messages_with_usage: int = 0
+    chats: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+
+
+class UserUsageBuckets(BaseModel):
+    """Day/week/month rollups over the requested window.
+
+    Additive to UserUsageResponse: older clients ignore it, newer ones render
+    the period cards from it instead of deriving them from the heatmap.
+    """
+
+    daily: list[UserUsageBucketEntry] = []
+    weekly: list[UserUsageBucketEntry] = []
+    monthly: list[UserUsageBucketEntry] = []
+
+
+class UserUsageCacheStats(BaseModel):
+    """Cache hit ratio. `cached_tokens` is a SUBSET of `input_tokens`."""
+
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    hit_ratio: float = 0
+    tokens_saved: int = 0
+
+
+class UserUsageCoverage(BaseModel):
+    """How much of the activity actually carries token data.
+
+    Reported so the UI can say "tokens measured since <date>" instead of
+    presenting a partial sum as a lifetime total. `messages_with_usage` is
+    assistant messages only, which is the only role that carries usage.
+    """
+
+    first_message_at: Optional[int] = None
+    first_usage_at: Optional[int] = None
+    assistant_messages: int = 0
+    assistant_messages_with_usage: int = 0
+    coverage_ratio: float = 0
+
+
 class UserUsageResponse(BaseModel):
     totals: UserUsageTotals
     heatmap: list[UserUsageHeatmapEntry]
@@ -347,6 +399,9 @@ class UserUsageResponse(BaseModel):
     top_models: list[UserUsageModelEntry]
     top_tools: list[UserUsageToolEntry] = []
     period: UserUsagePeriod
+    buckets: UserUsageBuckets = UserUsageBuckets()
+    cache: UserUsageCacheStats = UserUsageCacheStats()
+    coverage: UserUsageCoverage = UserUsageCoverage()
 
 
 def _week_start(date: datetime) -> datetime:
@@ -389,6 +444,121 @@ def _build_cumulative_heatmap(heatmap: list[dict]) -> list[dict]:
             }
         )
     return cumulative
+
+
+def _rollup_buckets(daily: list[dict], granularity: str) -> list[dict]:
+    """Fold per-day usage rows into day/week/month buckets.
+
+    Aggregation happens on the numbers already computed per day, so a week is
+    the sum of its days and a month the sum of its weeks -- no second query and
+    no chance of the granularities disagreeing with each other.
+
+    `chats` is summed, not de-duplicated across days. A chat that spans two days
+    is counted once per day, which matches how the heatmap already counts it;
+    de-duplicating here would make the bucket disagree with the heatmap the user
+    is looking at in the same panel.
+    """
+    if granularity == 'daily':
+        # Normalise the same shape the week/month path produces, so the caller
+        # never has to know which granularity it asked for. Without this, daily
+        # rows lacked total_tokens and the period cards would read zero.
+        return [
+            {
+                'key': row['date'],
+                'start_date': int(
+                    datetime.strptime(row['date'], '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()
+                ),
+                'end_date': int(
+                    datetime.strptime(row['date'], '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()
+                )
+                + 86399,
+                'messages': row.get('messages', 0),
+                'assistant_messages': row.get('assistant_messages', 0),
+                'assistant_messages_with_usage': row.get('assistant_messages_with_usage', 0),
+                'chats': row.get('chats', 0),
+                'input_tokens': row.get('input_tokens', 0),
+                'output_tokens': row.get('output_tokens', 0),
+                'cached_tokens': row.get('cached_tokens', 0),
+                'total_tokens': row.get('input_tokens', 0) + row.get('output_tokens', 0),
+            }
+            for row in daily
+        ]
+
+    buckets: dict[str, dict] = {}
+    for row in daily:
+        day = datetime.strptime(row['date'], '%Y-%m-%d')
+        if granularity == 'weekly':
+            start = _week_start(day)
+            key = start.strftime('%Y-%m-%d')
+            end = start + timedelta(days=6)
+        elif granularity == 'monthly':
+            start = day.replace(day=1)
+            key = start.strftime('%Y-%m')
+            end = (start + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+        else:
+            raise ValueError(f'unsupported granularity: {granularity}')
+
+        entry = buckets.setdefault(
+            key,
+            {
+                'key': key,
+                'start_date': int(start.replace(tzinfo=timezone.utc).timestamp()),
+                'end_date': int(end.replace(tzinfo=timezone.utc).timestamp()) + 86399,
+                'messages': 0,
+                'assistant_messages': 0,
+                'assistant_messages_with_usage': 0,
+                'chats': 0,
+                'input_tokens': 0,
+                'output_tokens': 0,
+                'cached_tokens': 0,
+                'total_tokens': 0,
+            },
+        )
+        entry['messages'] += row.get('messages', 0)
+        entry['assistant_messages'] += row.get('assistant_messages', 0)
+        entry['assistant_messages_with_usage'] += row.get('assistant_messages_with_usage', 0)
+        entry['chats'] += row.get('chats', 0)
+        entry['input_tokens'] += row.get('input_tokens', 0)
+        entry['output_tokens'] += row.get('output_tokens', 0)
+        entry['cached_tokens'] += row.get('cached_tokens', 0)
+        entry['total_tokens'] += row.get('input_tokens', 0) + row.get('output_tokens', 0)
+
+    return [buckets[key] for key in sorted(buckets)]
+
+
+def _cache_stats(rows: list[dict]) -> dict:
+    """Cache hit ratio over the given daily rows.
+
+    Cached tokens are part of the input, so the ratio is cached/input. Guarded
+    against a zero denominator: a user with only output tokens (or no usage at
+    all) must get 0, not a division error.
+    """
+    cached = sum(row.get('cached_tokens', 0) for row in rows)
+    input_tokens = sum(row.get('input_tokens', 0) for row in rows)
+    return {
+        'input_tokens': input_tokens,
+        'cached_tokens': cached,
+        'hit_ratio': round(cached / input_tokens * 100, 1) if input_tokens else 0,
+        'tokens_saved': cached,
+    }
+
+
+def _messages_with_usage(rows: list[dict]) -> int:
+    """Assistant messages that actually carried token data.
+
+    Compared against the period's assistant total this gives the coverage
+    percentage the UI shows next to the token number, so a partial sum is never
+    presented as if it were complete.
+    """
+    return sum(row.get('assistant_messages_with_usage', 0) for row in rows)
+
+
+def _first_usage_timestamp(rows: list[dict]) -> Optional[int]:
+    """Start of the earliest day that carried token data."""
+    days = [row['date'] for row in rows if row.get('assistant_messages_with_usage')]
+    if not days:
+        return None
+    return int(datetime.strptime(min(days), '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp())
 
 
 def _calculate_streaks(heatmap: list[dict]) -> dict[str, int]:
@@ -737,6 +907,10 @@ async def get_user_usage_by_session_user(
     heatmap = await ChatMessages.get_user_daily_usage(user.id, period_start, period_end, timezone=user.timezone, db=db)
     top_models = await ChatMessages.get_user_top_models(user.id, period_start, period_end, db=db)
     top_tools = await ChatMessages.get_user_top_tools(user.id, period_start, period_end, db=db)
+    usage_buckets = await ChatMessages.get_user_usage_buckets(
+        user.id, period_start, period_end, timezone=user.timezone, db=db
+    )
+    first_message_at = await ChatMessages.get_user_first_message_created_at(user.id, db=db)
 
     streaks = _calculate_streaks(heatmap)
     total_messages = period_summary.get('messages', 0)
@@ -776,6 +950,24 @@ async def get_user_usage_by_session_user(
         top_models=top_models,
         top_tools=top_tools,
         period=UserUsagePeriod(start_date=period_start, end_date=period_end, days=period_days),
+        buckets=UserUsageBuckets(
+            daily=[UserUsageBucketEntry(**row) for row in _rollup_buckets(usage_buckets, 'daily')],
+            weekly=[UserUsageBucketEntry(**row) for row in _rollup_buckets(usage_buckets, 'weekly')],
+            monthly=[UserUsageBucketEntry(**row) for row in _rollup_buckets(usage_buckets, 'monthly')],
+        ),
+        cache=UserUsageCacheStats(**_cache_stats(usage_buckets)),
+        coverage=UserUsageCoverage(
+            first_message_at=first_message_at,
+            first_usage_at=_first_usage_timestamp(usage_buckets),
+            assistant_messages=period_summary.get('assistant_messages', 0),
+            assistant_messages_with_usage=_messages_with_usage(usage_buckets),
+            coverage_ratio=round(
+                _messages_with_usage(usage_buckets) / period_summary.get('assistant_messages', 1) * 100,
+                1,
+            )
+            if period_summary.get('assistant_messages')
+            else 0,
+        ),
     )
 
 
