@@ -57,6 +57,41 @@ RATE_LIMIT = 'rate_limited'
 UPSTREAM_ERROR = 'upstream_error'
 OK = 'ok'
 
+# Phrases that identify a fault when no HTTP status is available. The proxy
+# raises plain exceptions for some upstream answers, so the status regex finds
+# nothing and the message is all there is to go on.
+_TEXT_SIGNATURES = (
+    ('model not found', NOT_FOUND),
+    ('model_not_found', NOT_FOUND),
+    ('no active credentials for provider', NOT_FOUND),
+    ('does not exist', NOT_FOUND),
+    ('not a valid model', NOT_FOUND),
+    ('invalid api key', AUTH),
+    ('unauthorized', AUTH),
+    ('authentication failed', AUTH),
+    ('forbidden', AUTH),
+    ('rate limit', RATE_LIMIT),
+    ('too many requests', RATE_LIMIT),
+)
+
+# Phrases that mean the transport never completed. These are the only messages
+# that justify calling something unreachable.
+_CONNECTION_MARKERS = (
+    'clientconnectorerror',
+    'cannot connect',
+    'connect call failed',
+    'connection refused',
+    'connection reset',
+    'name or service not known',
+    'nodename nor servname',
+    'temporary failure in name resolution',
+    'timed out',
+    'timeout',
+    'server disconnected',
+    'ssl',
+)
+
+
 
 @dataclass
 class Diagnosis:
@@ -136,6 +171,124 @@ def _provider_message(body: str) -> str:
     if isinstance(err, str):
         return err[:200]
     return str(data.get('message') or data.get('detail') or '')[:200]
+
+
+def explain_unlisted(
+    model_id: str,
+    *,
+    declared_on: list[str] | None = None,
+    workspace_exists: bool = False,
+    workspace_active: Optional[bool] = None,
+) -> tuple[str, str]:
+    """Explain why a model is absent from the pool, and what to do about it.
+
+    Three very different causes look the same from the outside:
+
+      * nothing declares it                 -> add it to a connection's model_ids
+      * a connection declares it, but a workspace row with is_active=0 shadows it
+      * a connection declares it, and the connection is disabled
+
+    The middle one is the one that wasted the most time: the model is listed on a
+    working connection, so the connection looks broken, when in truth a disabled
+    workspace row is hiding it.
+    """
+    declared_on = declared_on or []
+
+    if workspace_exists and workspace_active is False:
+        where = f' pada {", ".join(declared_on)}' if declared_on else ''
+        return (
+            'Model dideklarasikan pada koneksi, tetapi dinonaktifkan di workspace',
+            (
+                f'Model ini terdaftar{where}, namun ada baris model workspace di '
+                'database dengan is_active=0. Baris itu menutupi deklarasi koneksi, '
+                'sehingga model tidak masuk ke pool. Aktifkan kembali baris itu, '
+                'atau hapus agar deklarasi koneksi yang dipakai.'
+            ),
+        )
+
+    if declared_on:
+        return (
+            'Model dideklarasikan tetapi tidak masuk pool',
+            (
+                'Model terdaftar pada koneksi '
+                + ', '.join(declared_on)
+                + ', tetapi tidak muncul pada daftar model. Periksa apakah koneksi '
+                'itu aktif dan apakah ada baris workspace yang menutupinya.'
+            ),
+        )
+
+    return (
+        'Tidak ada koneksi yang menyediakan model ini',
+        (
+            'Model tidak terdaftar di model_ids koneksi mana pun dan tidak '
+            'diiklankan oleh endpoint mana pun. Tambahkan ke daftar model koneksi '
+            'yang benar, atau periksa ejaan namanya.'
+        ),
+    )
+
+
+def classify_text(message: str, *, endpoint: str = '', requested_model: str = '') -> Diagnosis:
+    """Classify a bare error message when no HTTP status was captured.
+
+    The proxy raises plain exceptions for some upstream answers -- "Model not
+    found" arrives with no status at all. Treating every such message as
+    unreachable sends the user to check DNS when the real answer is that the
+    model name is wrong.
+    """
+    low = (message or '').lower()
+    common = {
+        'endpoint': endpoint,
+        'requested_model': requested_model,
+        'upstream_model': requested_model,
+        'body_excerpt': _excerpt(message),
+    }
+
+    # A transport failure is the only thing that earns "unreachable".
+    if any(marker in low for marker in _CONNECTION_MARKERS):
+        return Diagnosis(
+            ok=False,
+            code=UNREACHABLE,
+            summary='Endpoint tidak dapat dihubungi',
+            hint='Periksa jaringan, DNS, atau proxy koneksi ini.',
+            **common,
+        )
+
+    for phrase, code in _TEXT_SIGNATURES:
+        if phrase in low:
+            if code == NOT_FOUND:
+                return Diagnosis(
+                    ok=False,
+                    code=NOT_FOUND,
+                    summary='Model tidak tersedia di endpoint ini',
+                    hint=(
+                        'Endpoint hidup, tetapi tidak mengenali nama model ini. '
+                        'Jika nama memakai prefix (mis. "bansos/"), coba tanpa prefix.'
+                    ),
+                    **common,
+                )
+            if code == AUTH:
+                return Diagnosis(
+                    ok=False,
+                    code=AUTH,
+                    summary='Kredensial ditolak endpoint ini',
+                    hint='Periksa API key pada pengaturan koneksi.',
+                    **common,
+                )
+            return Diagnosis(
+                ok=False,
+                code=RATE_LIMIT,
+                summary='Endpoint membatasi laju permintaan',
+                hint='Coba lagi nanti atau ganti koneksi.',
+                **common,
+            )
+
+    return Diagnosis(
+        ok=False,
+        code=UPSTREAM_ERROR,
+        summary='Permintaan gagal tanpa status HTTP',
+        hint=(message or '')[:200],
+        **common,
+    )
 
 
 def classify(

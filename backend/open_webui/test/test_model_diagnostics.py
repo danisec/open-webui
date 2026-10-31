@@ -40,6 +40,8 @@ UPSTREAM_ERROR = _m.UPSTREAM_ERROR
 classify = _m.classify
 endpoint_label = _m.endpoint_label
 looks_like_challenge = _m.looks_like_challenge
+classify_text = _m.classify_text
+explain_unlisted = _m.explain_unlisted
 
 CLOUDFLARE_HTML = (
     '<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title>'
@@ -216,3 +218,91 @@ def test_to_dict_is_json_serialisable():
     )
     payload = json.dumps(d.to_dict())
     assert 'blocked_by_challenge' in payload
+
+
+# ── messages with no HTTP status (proxy raises a plain exception) ────────────
+def test_model_not_found_message_is_not_unreachable():
+    """The proxy raises 'Model not found' with no status.
+
+    Treating that as unreachable sends the user to check DNS when the real
+    answer is that the model name is wrong. This was a real regression.
+    """
+    d = classify_text('Model not found', endpoint='http://model-rotator:8891/v1', requested_model='glm-5.3-flash')
+    assert d.code == NOT_FOUND
+    assert not d.ok
+
+
+def test_no_active_credentials_message_is_model_not_found():
+    d = classify_text('No active credentials for provider: bansos')
+    assert d.code == NOT_FOUND
+
+
+def test_connection_refused_is_unreachable():
+    d = classify_text('ClientConnectorError: Cannot connect to host model-rotator:8891')
+    assert d.code == UNREACHABLE
+
+
+def test_dns_failure_is_unreachable():
+    d = classify_text('[Errno -2] Name or service not known')
+    assert d.code == UNREACHABLE
+
+
+def test_timeout_is_unreachable():
+    d = classify_text('asyncio.TimeoutError: timed out')
+    assert d.code == UNREACHABLE
+
+
+def test_auth_message_without_status_is_auth():
+    d = classify_text('401 Unauthorized: invalid api key')
+    assert d.code == AUTH
+
+
+def test_unknown_message_falls_back_to_upstream_error():
+    d = classify_text('something odd happened')
+    assert d.code == UPSTREAM_ERROR
+
+
+def test_classify_text_never_raises():
+    for msg in ('', 'x' * 5000, None, 'Model not found', 'timed out'):
+        d = classify_text(msg or '')
+        assert d.code
+
+
+# ── explaining an absent model ──────────────────────────────────────────────
+def test_unlisted_disabled_workspace_row_is_named():
+    """The real case: declared on a healthy connection, hidden by is_active=0."""
+    summary, hint = explain_unlisted(
+        'glm-5.3-flash',
+        declared_on=['model-rotator:8891'],
+        workspace_exists=True,
+        workspace_active=False,
+    )
+    assert 'workspace' in summary.lower()
+    assert 'is_active=0' in hint
+    assert 'model-rotator:8891' in hint
+
+
+def test_unlisted_declared_but_not_pooled():
+    summary, hint = explain_unlisted(
+        'x', declared_on=['a:1'], workspace_exists=False
+    )
+    assert 'pool' in summary.lower() or 'pool' in hint.lower()
+    assert 'a:1' in hint
+
+
+def test_unlisted_nothing_declares_it():
+    summary, hint = explain_unlisted('x')
+    assert 'tidak ada koneksi' in summary.lower()
+
+
+def test_unlisted_active_workspace_row_is_not_blamed():
+    """An active row is not the problem, so it must not be named as one."""
+    summary, hint = explain_unlisted(
+        'x', declared_on=['a:1'], workspace_exists=True, workspace_active=True
+    )
+    assert 'is_active=0' not in hint
+
+
+def test_unlisted_handles_empty_declared_list():
+    summary, hint = explain_unlisted('x', declared_on=[], workspace_exists=False)
+    assert summary and hint

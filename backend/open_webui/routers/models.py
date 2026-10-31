@@ -1475,7 +1475,7 @@ async def test_model_connection(
     """
     import time
 
-    from open_webui.utils.model_diagnostics import classify, endpoint_label
+    from open_webui.utils.model_diagnostics import classify, classify_text, endpoint_label, explain_unlisted
     from open_webui.utils.model_resolution import resolve_model
 
     model_id = form_data.id
@@ -1515,7 +1515,21 @@ async def test_model_connection(
             'resolution': resolution.to_dict() if resolution else None,
         }
 
-    # 2. Send one minimal completion through the normal path, so the probe
+    # 2. Make sure the model pool knows this model.
+    #
+    # utils/chat.py resolves against request.app.state.MODELS without ever
+    # refreshing it, so a stale or cold pool reports "Model not found" for a
+    # model that exists and works. Warming it here means the test measures the
+    # model, not the state of a cache.
+    try:
+        from open_webui.utils.models import get_all_models as refresh_model_pool
+
+        if model_id not in getattr(request.app.state, 'MODELS', {}):
+            await refresh_model_pool(request, refresh=True, user=user)
+    except Exception as exc:
+        log.debug(f'model pool refresh failed for {model_id}: {exc}')
+
+    # 3. Send one minimal completion through the normal path, so the probe
     #    exercises the same routing the chat does.
     from open_webui.utils.chat import generate_chat_completion
 
@@ -1571,8 +1585,9 @@ async def test_model_connection(
                 'requested_model': model_id,
             }
     except Exception as exc:
-        # An exception means the proxy could not complete the call at all. The
-        # message often carries the upstream status, so classify on it.
+        # An exception means the proxy could not complete the call at all. When
+        # the message carries a status, use it; otherwise classify on the text,
+        # because "Model not found" must not be reported as unreachable.
         message = str(exc)
         status = None
         m = re.search(r'\b(\d{3})\b', message)
@@ -1581,16 +1596,57 @@ async def test_model_connection(
                 status = int(m.group(1))
             except ValueError:
                 status = None
-        diagnosis = classify(
-            status=status,
-            content_type='',
-            body=message,
-            endpoint=resolution.best.url if resolution and resolution.best else '',
-            requested_model=model_id,
-            latency_ms=int((time.time() - started) * 1000),
-        ).to_dict()
-        # classify() cannot see the exception type; keep it for the report.
+
+        if status is not None:
+            diagnosis = classify(
+                status=status,
+                content_type='',
+                body=message,
+                endpoint=resolution.best.url if resolution and resolution.best else '',
+                requested_model=model_id,
+                latency_ms=int((time.time() - started) * 1000),
+            ).to_dict()
+        else:
+            diagnosis = classify_text(
+                message,
+                endpoint=resolution.best.url if resolution and resolution.best else '',
+                requested_model=model_id,
+            ).to_dict()
+            diagnosis['latency_ms'] = int((time.time() - started) * 1000)
+
         diagnosis.setdefault('extra', {})['exception'] = type(exc).__name__
+
+        # If the pool still does not know the model after a refresh, say so
+        # plainly. The usual cause is not a broken connection but a disabled
+        # workspace row shadowing a healthy declaration, so the row is checked
+        # before blaming the endpoint.
+        if diagnosis.get('code') == 'model_not_found' and model_id not in getattr(
+            request.app.state, 'MODELS', {}
+        ):
+            workspace_exists = False
+            workspace_active = None
+            try:
+                from open_webui.models.models import Models as WorkspaceModels
+
+                row = await WorkspaceModels.get_model_by_id(model_id)
+                if row is not None:
+                    workspace_exists = True
+                    workspace_active = bool(row.is_active)
+            except Exception as db_exc:
+                log.debug(f'workspace lookup failed for {model_id}: {db_exc}')
+
+            declared_on = [
+                endpoint_label(c.url) for c in (resolution.candidates if resolution else [])
+            ]
+            summary, hint = explain_unlisted(
+                model_id,
+                declared_on=declared_on,
+                workspace_exists=workspace_exists,
+                workspace_active=workspace_active,
+            )
+            diagnosis.update({'code': 'model_unlisted', 'summary': summary, 'hint': hint})
+            if workspace_exists:
+                diagnosis.setdefault('extra', {})['workspace_active'] = workspace_active
 
     if diagnosis and resolution is not None:
         diagnosis['resolution'] = resolution.to_dict()
