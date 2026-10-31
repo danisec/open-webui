@@ -1442,6 +1442,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Виявлено шлях до файлової системи моделі. Для оновлення потрібно вказати коротке ім'я моделі, не вдасться продовжити.",
 	"Model is now private": "Модель тепер приватна",
 	"Model is now public": "Модель тепер публічна",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Список моделей оновлено",
 	"Model loaded successfully": "Модель успішно завантажено",
 	"Model name already exists, please choose a different one": "Така назва моделі вже існує, виберіть іншу",

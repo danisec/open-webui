@@ -1430,6 +1430,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "모델 파일 시스템 경로가 감지되었습니다. 업데이트하려면 모델 단축 이름이 필요하며 계속할 수 없습니다.",
 	"Model is now private": "모델이 비공개로 전환되었습니다",
 	"Model is now public": "모델이 공개로 전환되었습니다",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "모델 목록이 갱신되었습니다",
 	"Model loaded successfully": "모델이 성공적으로 로드되었습니다",
 	"Model name already exists, please choose a different one": "이 모델 이름은 이미 존재합니다. 다른 이름을 선택해주세요.",

@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Modelin fayl sistemi yolu aşkar edildi. Yeniləmə üçün modelin qısa adı tələb olunur, davam etmək mümkün deyil.",
 	"Model is now private": "Model indi özəldir",
 	"Model is now public": "Model indi ictimaidir",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Model siyahısı yeniləndi",
 	"Model loaded successfully": "Model uğurla yükləndi",
 	"Model name already exists, please choose a different one": "Model adı artıq mövcuddur, zəhmət olmasa başqasını seçin",

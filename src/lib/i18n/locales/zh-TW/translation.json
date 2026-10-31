@@ -1430,6 +1430,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "偵測到模型檔案系統路徑。更新需要模型簡稱，因此無法繼續。",
 	"Model is now private": "已將模型設為私人",
 	"Model is now public": "已將模型設為公開",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "模型列表已更新",
 	"Model loaded successfully": "模型載入成功",
 	"Model name already exists, please choose a different one": "模型名稱已存在，請使用不同的名稱",

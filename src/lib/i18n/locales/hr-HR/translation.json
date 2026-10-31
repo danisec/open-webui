@@ -1438,6 +1438,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Otkriven put datotečnog sustava modela. Kratko ime modela je potrebno za ažuriranje, nije moguće nastaviti.",
 	"Model is now private": "Model je sada privatan",
 	"Model is now public": "Model je sada javan",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Popis modela osvježen",
 	"Model loaded successfully": "Model uspješno učitan",
 	"Model name already exists, please choose a different one": "Naziv modela već postoji, odaberite drugi",

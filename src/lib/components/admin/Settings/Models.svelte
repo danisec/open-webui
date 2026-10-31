@@ -712,9 +712,23 @@
 		try {
 			const res = await testModelConnection(localStorage.token, id);
 			if (res?.ok) {
-				toast.success(`${id} — ${$i18n.t('Connected')} (${res.latency_ms}ms)`, { id: toastId });
+				const where = res?.endpoint_label ? ` · ${res.endpoint_label}` : '';
+				toast.success(`${id} — ${$i18n.t('Connected')} (${res.latency_ms}ms)${where}`, {
+					id: toastId
+				});
 			} else {
-				toast.error(`${id} — ${res?.error ?? $i18n.t('Connection failed')}`, { id: toastId });
+				// A bare "HTTP 403" told the user nothing: a bot wall, a rejected key
+				// and a missing model all looked the same. The backend now returns a
+				// classified fault with the endpoint and model actually used, so the
+				// toast names the cause and the next step.
+				const lines: string[] = [`${id} — ${res?.summary ?? $i18n.t('Connection failed')}`];
+				if (res?.http_status) lines.push(`HTTP ${res.http_status}`);
+				if (res?.endpoint_label) lines.push(`${$i18n.t('Endpoint')}: ${res.endpoint_label}`);
+				if (res?.hint) lines.push(res.hint);
+				if (res?.ambiguous) lines.push($i18n.t('Model is registered on more than one connection'));
+				// A longer duration: this message carries the endpoint, the status and
+				// the next step, which cannot be read in the default few seconds.
+				toast.error(lines.join('\n'), { id: toastId, duration: 20000 });
 			}
 		} catch (error) {
 			const detail = (error as { detail?: string })?.detail ?? error;

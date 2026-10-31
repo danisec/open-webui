@@ -1450,6 +1450,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "تم اكتشاف مسار نظام الملفات النموذجي. الاسم المختصر للنموذج مطلوب للتحديث، ولا يمكن الاستمرار.",
 	"Model is now private": "النموذج خاص الآن",
 	"Model is now public": "النموذج عام الآن",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "تم تحديث قائمة النماذج",
 	"Model loaded successfully": "تم تحميل النموذج بنجاح",
 	"Model name already exists, please choose a different one": "اسم النموذج موجود بالفعل، يرجى اختيار اسم آخر",

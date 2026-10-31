@@ -1438,6 +1438,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "נתיב מערכת הקבצים של המודל זוהה. נדרש שם קצר של המודל לעדכון, לא ניתן להמשיך.",
 	"Model is now private": "המודל פרטי כעת",
 	"Model is now public": "המודל ציבורי כעת",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "רשימת המודלים רועננה",
 	"Model loaded successfully": "המודל נטען בהצלחה",
 	"Model name already exists, please choose a different one": "שם המודל כבר קיים, יש לבחור שם אחר",

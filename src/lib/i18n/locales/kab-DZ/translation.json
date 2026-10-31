@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Abrid n unagraw n wammud iban-d. Isem n umudil yettwasra i uleqqem, ur yezmir ara ad ikemmel.",
 	"Model is now private": "",
 	"Model is now public": "",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "",
 	"Model loaded successfully": "",
 	"Model name already exists, please choose a different one": "Yella yakan yisem n tmudemt, ma ulac aɣilif fren wayeḍ yemwalafen",

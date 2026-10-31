@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Ανιχνεύθηκε διαδρομή αρχείου μοντέλου. Το σύντομο όνομα μοντέλου απαιτείται για ενημέρωση, δεν μπορεί να συνεχιστεί.",
 	"Model is now private": "Το μοντέλο είναι πλέον ιδιωτικό",
 	"Model is now public": "Το μοντέλο είναι πλέον δημόσιο",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Η λίστα μοντέλων ανανεώθηκε",
 	"Model loaded successfully": "Το μοντέλο φορτώθηκε με επιτυχία",
 	"Model name already exists, please choose a different one": "Το όνομα του μοντέλου υπάρχει ήδη, παρακαλώ επιλέξτε διαφορετικό",

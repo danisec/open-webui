@@ -1430,6 +1430,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "དཔེ་དབྱིབས་ཀྱི་ཡིག་ཆ་མ་ལག་ལམ་བུ་རྙེད་སོང་། གསར་སྒྱུར་གྱི་ཆེད་དུ་དཔེ་དབྱིབས་ཀྱི་མིང་ཐུང་ངུ་དགོས། མུ་མཐུད་མི་ཐུབ།",
 	"Model is now private": "དཔེ་དབྱིབས་ད་ལྟ་སྒེར་གྱི་ཡིན།",
 	"Model is now public": "དཔེ་དབྱིབས་ད་ལྟ་སྤྱི་པའི་ཡིན།",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "དཔེ་དབྱིབས་ཀྱི་ཐོ་གཞུང་གསར་སྒྱུར་བྱས་ཟིན།",
 	"Model loaded successfully": "དཔེ་དབྱིབས་ལེགས་པར་ནང་འཇུག་བྱས་ཟིན།",
 	"Model name already exists, please choose a different one": "དཔེ་དབྱིབས་ཀྱི་མིང་སྔར་ནས་ཡོད། མིང་གཞན་ཞིག་འདེམས་རོགས།",

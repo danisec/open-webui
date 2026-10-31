@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Modeloaren fitxategi sistemaren bidea detektatu da. Modeloaren izen laburra behar da eguneratzeko, ezin da jarraitu.",
 	"Model is now private": "Modeloa pribatua da orain",
 	"Model is now public": "Modeloa publikoa da orain",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Modeloen zerrenda freskatu da",
 	"Model loaded successfully": "Modeloa ongi kargatu da",
 	"Model name already exists, please choose a different one": "Modeloaren izena badago lehendik; aukeratu beste bat",

@@ -1442,6 +1442,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Modelio failų sistemos kelias aptiktas. Reikalingas trumpas modelio pavadinimas atnaujinimui.",
 	"Model is now private": "Modelis dabar privatus",
 	"Model is now public": "Modelis dabar viešas",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Modelių sąrašas atnaujintas",
 	"Model loaded successfully": "Modelis įkeltas į atmintį sėkmingai",
 	"Model name already exists, please choose a different one": "Toks modelio pavadinimas jau yra, pasirinkite kitą",

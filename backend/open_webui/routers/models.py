@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import posixpath
+import re
 import time
 from copy import deepcopy
 from typing import Optional
@@ -1459,39 +1460,154 @@ async def test_model_connection(
     form_data: ModelIdForm,
     user=Depends(get_admin_user),
 ):
-    """Send a minimal completion to a model to check it is reachable."""
+    """Check that a model is reachable, and say precisely why when it is not.
+
+    The previous implementation returned `HTTP {status}` and nothing else, which
+    made three unrelated faults look identical:
+
+        Cloudflare challenge  -> "HTTP 403"
+        key rejected          -> "HTTP 401"
+        model absent upstream -> "HTTP 404"
+
+    The information needed to tell them apart was already in the server log. It
+    is now returned to the caller, together with the endpoint and model that
+    were actually used, so the answer can be acted on.
+    """
     import time
 
+    from open_webui.utils.model_diagnostics import classify, endpoint_label
+    from open_webui.utils.model_resolution import resolve_model
+
+    model_id = form_data.id
+    started = time.time()
+
+    # 1. Which connection serves this model? More than one is a conflict worth
+    #    reporting, because the merge in get_all_models() silently keeps the
+    #    first and the user cannot see that a second, working copy exists.
+    resolution = None
+    try:
+        # Imported here: routers.openai imports from this module's package, so a
+        # module-level import would be circular.
+        from open_webui.routers.openai import get_openai_runtime_config
+
+        _, base_urls, keys, api_configs = await get_openai_runtime_config()
+        resolution = await resolve_model(
+            model_id,
+            base_urls=base_urls,
+            api_configs=api_configs,
+            keys=keys,
+        )
+    except Exception as exc:
+        log.warning(f'model resolution failed for {model_id}: {exc}')
+
+    if resolution is not None and not resolution.found:
+        return {
+            'ok': False,
+            'code': 'model_unlisted',
+            'summary': 'Tidak ada koneksi yang menyediakan model ini',
+            'hint': (
+                'Model tidak terdaftar di model_ids koneksi mana pun dan tidak '
+                'diiklankan oleh endpoint mana pun. Tambahkan ke daftar model '
+                'koneksi yang benar, atau periksa ejaan namanya.'
+            ),
+            'requested_model': model_id,
+            'latency_ms': int((time.time() - started) * 1000),
+            'resolution': resolution.to_dict() if resolution else None,
+        }
+
+    # 2. Send one minimal completion through the normal path, so the probe
+    #    exercises the same routing the chat does.
     from open_webui.utils.chat import generate_chat_completion
 
-    started = time.time()
     payload = {
-        'model': form_data.id,
+        'model': model_id,
         'messages': [{'role': 'user', 'content': 'ping'}],
         'stream': False,
         'max_tokens': 8,
     }
+
+    diagnosis = None
     try:
         res = await generate_chat_completion(request, payload, user)
         latency = int((time.time() - started) * 1000)
 
         if isinstance(res, StreamingResponse):
-            return {'ok': True, 'latency_ms': latency, 'response': '(streaming)'}
-        if getattr(res, 'status_code', 200) >= 400:
-            return {'ok': False, 'latency_ms': latency, 'error': f'HTTP {res.status_code}'}
+            diagnosis = {
+                'ok': True,
+                'code': 'ok',
+                'summary': 'Terhubung (streaming)',
+                'latency_ms': latency,
+            }
+        elif getattr(res, 'status_code', 200) >= 400:
+            # The proxy returned an error response instead of raising. Its body
+            # is what distinguishes a bot wall from a permission problem.
+            body = ''
+            try:
+                raw = getattr(res, 'body', b'')
+                body = raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else str(raw)
+            except Exception:
+                body = ''
+            diagnosis = classify(
+                status=res.status_code,
+                content_type=getattr(res, 'media_type', '') or '',
+                body=body,
+                endpoint=resolution.best.url if resolution and resolution.best else '',
+                requested_model=model_id,
+                latency_ms=latency,
+            ).to_dict()
+        else:
+            content = ''
+            try:
+                content = (res['choices'][0]['message'].get('content') or '').strip()
+            except Exception:
+                pass
+            diagnosis = {
+                'ok': True,
+                'code': 'ok',
+                'summary': 'Terhubung',
+                'response': content[:200],
+                'latency_ms': latency,
+                'endpoint': resolution.best.url if resolution and resolution.best else '',
+                'requested_model': model_id,
+            }
+    except Exception as exc:
+        # An exception means the proxy could not complete the call at all. The
+        # message often carries the upstream status, so classify on it.
+        message = str(exc)
+        status = None
+        m = re.search(r'\b(\d{3})\b', message)
+        if m:
+            try:
+                status = int(m.group(1))
+            except ValueError:
+                status = None
+        diagnosis = classify(
+            status=status,
+            content_type='',
+            body=message,
+            endpoint=resolution.best.url if resolution and resolution.best else '',
+            requested_model=model_id,
+            latency_ms=int((time.time() - started) * 1000),
+        ).to_dict()
+        # classify() cannot see the exception type; keep it for the report.
+        diagnosis.setdefault('extra', {})['exception'] = type(exc).__name__
 
-        content = ''
-        try:
-            content = (res['choices'][0]['message'].get('content') or '').strip()
-        except Exception:
-            pass
-        return {'ok': True, 'latency_ms': latency, 'response': content[:200]}
-    except Exception as e:
-        return {
-            'ok': False,
-            'latency_ms': int((time.time() - started) * 1000),
-            'error': str(e)[:300],
-        }
+    if diagnosis and resolution is not None:
+        diagnosis['resolution'] = resolution.to_dict()
+        if diagnosis.get('endpoint'):
+            diagnosis['endpoint_label'] = endpoint_label(diagnosis['endpoint'])
+        if resolution.ambiguous:
+            others = [c for c in resolution.candidates if resolution.best and c.idx != resolution.best.idx]
+            diagnosis['ambiguous'] = True
+            diagnosis['other_candidates'] = [
+                {'idx': c.idx, 'url': c.url, 'via': c.via} for c in others
+            ]
+            note = 'Model ini juga didaftarkan pada koneksi lain: ' + ', '.join(
+                endpoint_label(c.url) for c in others
+            )
+            diagnosis['hint'] = f'{diagnosis.get("hint", "")} {note}'.strip()
+
+    return diagnosis
 
 
 @router.delete('/delete/all', response_model=bool)

@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Laluan sistem fail model dikesan. Nama pendek model diperlukan untuk kemas kini, tidak boleh diteruskan.",
 	"Model is now private": "Model kini peribadi",
 	"Model is now public": "Model kini umum",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Senarai model disegar semula",
 	"Model loaded successfully": "Model berjaya dimuatkan",
 	"Model name already exists, please choose a different one": "Nama model sudah wujud, sila pilih yang lain",

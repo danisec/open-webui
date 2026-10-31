@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "აღმოჩენილია მოდელის ფაილური სისტემის ბილიკი. განახლებისთვის საჭიროა მოდელის მოკლე სახელი, გაგრძელება შეუძლებელია.",
 	"Model is now private": "მოდელი ახლა პირადია",
 	"Model is now public": "მოდელი ახლა საჯაროა",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "მოდელების სია განახლდა",
 	"Model loaded successfully": "მოდელი წარმატებით ჩაიტვირთა",
 	"Model name already exists, please choose a different one": "მოდელის სახელი უკვე არსებობს, აირჩიეთ სხვა",

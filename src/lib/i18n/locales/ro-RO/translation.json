@@ -1438,6 +1438,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Calea sistemului de fișiere al modelului detectată. Este necesar numele scurt al modelului pentru actualizare, nu se poate continua.",
 	"Model is now private": "Modelul este acum privat",
 	"Model is now public": "Modelul este acum public",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Lista de modele a fost reîmprospătată",
 	"Model loaded successfully": "Modelul a fost încărcat cu succes",
 	"Model name already exists, please choose a different one": "Numele modelului există deja, vă rugăm să alegeți altul",

@@ -1438,6 +1438,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Konstatēts modeļa failu sistēmas ceļš. Atjaunināšanai nepieciešams modeļa īsais nosaukums, nevar turpināt.",
 	"Model is now private": "Modelis tagad ir privāts",
 	"Model is now public": "Modelis tagad ir publisks",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Modeļu saraksts atsvaidzināts",
 	"Model loaded successfully": "Modelis veiksmīgi ielādēts",
 	"Model name already exists, please choose a different one": "Modeļa nosaukums jau eksistē, lūdzu, izvēlieties citu",

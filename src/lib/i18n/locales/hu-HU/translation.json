@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Modell fájlrendszer útvonal észlelve. A modell rövid neve szükséges a frissítéshez, nem folytatható.",
 	"Model is now private": "A modell mostantól privát",
 	"Model is now public": "A modell mostantól nyilvános",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Modell-lista frissítve",
 	"Model loaded successfully": "Modell sikeresen betöltve",
 	"Model name already exists, please choose a different one": "Ez a modellnév már létezik, válassz másikat",

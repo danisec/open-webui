@@ -1430,6 +1430,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "ตรวจพบเส้นทางระบบไฟล์ของโมเดล ต้องระบุชื่อย่อของโมเดลสำหรับการอัปเดต ไม่สามารถดำเนินการต่อได้",
 	"Model is now private": "โมเดลเป็นส่วนตัวแล้ว",
 	"Model is now public": "โมเดลเป็นสาธารณะแล้ว",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "รีเฟรชรายการโมเดลแล้ว",
 	"Model loaded successfully": "โหลดโมเดลสำเร็จแล้ว",
 	"Model name already exists, please choose a different one": "มีชื่อโมเดลนี้อยู่แล้ว โปรดเลือกชื่ออื่น",

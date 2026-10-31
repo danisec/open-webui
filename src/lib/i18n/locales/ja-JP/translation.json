@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "モデルファイルシステムパスが検出されました。モデルの短縮名が必要です。更新できません。",
 	"Model is now private": "モデルを非公開にしました",
 	"Model is now public": "モデルを公開しました",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "モデルリストを更新しました",
 	"Model loaded successfully": "モデルを正常にロードしました",
 	"Model name already exists, please choose a different one": "モデル名はすでに存在します。他の名前を入力してください。",

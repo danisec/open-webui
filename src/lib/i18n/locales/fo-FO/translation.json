@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Fíluskipanarslóð hjá modellinum funnin. Stutt modellnavn er kravt til dagføring; tað ber ikki til at halda fram.",
 	"Model is now private": "Modellið er nú privat",
 	"Model is now public": "Modellið er nú alment",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "",
 	"Model loaded successfully": "",
 	"Model name already exists, please choose a different one": "Modellnavnið er longu til; vel eitt annað",

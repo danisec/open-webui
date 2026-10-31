@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "मॉडल फ़ाइल सिस्टम पथ का पता चला. अद्यतन के लिए मॉडल संक्षिप्त नाम आवश्यक है, जारी नहीं रखा जा सकता.",
 	"Model is now private": "मॉडल अब निजी है",
 	"Model is now public": "मॉडल अब सार्वजनिक है",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "मॉडल सूची रीफ़्रेश की गई",
 	"Model loaded successfully": "मॉडल सफलतापूर्वक लोड हुआ",
 	"Model name already exists, please choose a different one": "मॉडल का नाम पहले से मौजूद है, कृपया कोई दूसरा नाम चुनें",

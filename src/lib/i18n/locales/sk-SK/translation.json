@@ -1442,6 +1442,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Zistená cesta v súborovom systéme. Je vyžadovaný krátky názov modelu pre aktualizáciu, nemožno pokračovať.",
 	"Model is now private": "Model je teraz súkromný",
 	"Model is now public": "Model je teraz verejný",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Zoznam modelov bol obnovený",
 	"Model loaded successfully": "Model bol úspešne načítaný",
 	"Model name already exists, please choose a different one": "Názov modelu už existuje, zvoľte iný",

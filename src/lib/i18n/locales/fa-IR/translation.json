@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "مسیر فایل سیستم مدل یافت شد. برای بروزرسانی نیاز است نام کوتاه مدل وجود داشته باشد.",
 	"Model is now private": "مدل اکنون خصوصی است",
 	"Model is now public": "مدل اکنون عمومی است",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "لیست مدل‌ها تازه‌سازی شد",
 	"Model loaded successfully": "مدل با موفقیت بارگذاری شد",
 	"Model name already exists, please choose a different one": "نام مدل قبلاً وجود دارد، لطفاً یک نام دیگر انتخاب کنید",

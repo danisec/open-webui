@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Model filesystem path gedetecteerd. Model shortname is vereist voor update, kan niet doorgaan.",
 	"Model is now private": "Model is nu privé",
 	"Model is now public": "Model is nu openbaar",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Modellenlijst vernieuwd",
 	"Model loaded successfully": "Model succesvol geladen",
 	"Model name already exists, please choose a different one": "Modelnaam bestaat al, kies een andere",

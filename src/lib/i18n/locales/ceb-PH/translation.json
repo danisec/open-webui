@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Namatikdan ang agianan sa modelo sa sistema sa file. Kinahanglan ang mubo nga ngalan sa modelo aron ma-update; dili makapadayon.",
 	"Model is now private": "Pribado na ang modelo",
 	"Model is now public": "Publiko na ang modelo",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Na-refresh na ang lista sa mga modelo",
 	"Model loaded successfully": "Malampusong nakarga ang modelo",
 	"Model name already exists, please choose a different one": "Anaa na ang ngalan sa modelo, palihog pagpili og lain",

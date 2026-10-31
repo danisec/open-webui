@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "মডেল ফাইলসিস্টেম পাথ পাওয়া গেছে। আপডেটের জন্য মডেলের শর্টনেম আবশ্যক, এগিয়ে যাওয়া যাচ্ছে না।",
 	"Model is now private": "মডেল এখন ব্যক্তিগত",
 	"Model is now public": "মডেল এখন সর্বজনীন",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "মডেলের তালিকা রিফ্রেশ হয়েছে",
 	"Model loaded successfully": "মডেল সফলভাবে লোড হয়েছে",
 	"Model name already exists, please choose a different one": "মডেলের নাম ইতিমধ্যে রয়েছে, অন্য একটি নাম দিন",

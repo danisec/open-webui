@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "மாதிரி கோப்பு முறைமை பாதை கண்டறியப்பட்டது. புதுப்பித்தலுக்கு மாதிரி சுருக்கப்பெயர் தேவை, தொடர முடியாது.",
 	"Model is now private": "",
 	"Model is now public": "",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "",
 	"Model loaded successfully": "",
 	"Model name already exists, please choose a different one": "மாதிரியின் பெயர் ஏற்கனவே உள்ளது, தயவுசெய்து வேறு ஒன்றைத் தேர்ந்தெடுக்கவும்",

@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Mallin tiedostojärjestelmäpolku havaittu. Mallin lyhytnimi vaaditaan päivitykseen, ei voida jatkaa.",
 	"Model is now private": "Malli on nyt yksityinen",
 	"Model is now public": "Malli on nyt julkinen",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Malliluettelo päivitetty",
 	"Model loaded successfully": "Malli ladattu onnistuneesti",
 	"Model name already exists, please choose a different one": "Mallin nimi on jo olemassa, valitse toinen nimi.",

@@ -1430,6 +1430,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Đường dẫn hệ thống tệp mô hình được phát hiện. Tên viết tắt mô hình là bắt buộc để cập nhật, không thể tiếp tục.",
 	"Model is now private": "Mô hình hiện đã ở chế độ riêng tư",
 	"Model is now public": "Mô hình hiện đã được công khai",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Đã làm mới danh sách mô hình",
 	"Model loaded successfully": "Đã nạp mô hình thành công",
 	"Model name already exists, please choose a different one": "Tên mô hình đã tồn tại, vui lòng chọn tên khác",

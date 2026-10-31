@@ -1434,6 +1434,7 @@
 	"Model filesystem path detected. Model shortname is required for update, cannot continue.": "Fuarthas cosán an samhail. Tá gearrainm an tsamhail ag teastáil le haghaidh nuashonraithe, ní féidir leanúint ar aghaidh.",
 	"Model is now private": "Tá an tsamhail príobháideach anois",
 	"Model is now public": "Tá an tsamhail poiblí anois",
+	"Model is registered on more than one connection": "Model is registered on more than one connection",
 	"Model list refreshed": "Liosta na samhlacha athnuachan",
 	"Model loaded successfully": "Luchtaithe go rathúil an tsamhail",
 	"Model name already exists, please choose a different one": "Tá ainm samhail ann cheana féin, roghnaigh ceann eile le do thoil",
