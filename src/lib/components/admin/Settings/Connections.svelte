@@ -53,6 +53,23 @@
 	let showAddOllamaConnectionModal = false;
 	let modelListRefreshing = false;
 
+	// Outbound User-Agent presets. Versions drift fast, so a preset only fills the
+	// editable input below -- it is never locked. 'default' sends no UA at all,
+	// leaving the HTTP client's own value (Python/<ver> aiohttp/<ver>).
+	const USER_AGENT_PRESETS = [
+		{ id: 'default', label: 'Default (aiohttp)', value: '' },
+		{ id: 'claude-cli', label: 'Claude Code CLI', value: 'claude-cli/2.0.1 (external, cli)' },
+		{ id: 'codex', label: 'Codex CLI', value: 'codex_cli_rs/0.106.0 (Linux; x86_64) xterm-256color' },
+		{ id: 'opencode', label: 'OpenCode', value: 'opencode/0.1.0' },
+		{ id: 'cline', label: 'Cline', value: 'Cline/3.0.0' },
+		{ id: 'cursor', label: 'Cursor', value: 'Cursor/1.0.0' }
+	];
+
+	const matchUserAgentPreset = (value: string) => {
+		const found = USER_AGENT_PRESETS.find((p) => p.value === (value ?? ''));
+		return found ? found.id : 'custom';
+	};
+
 	const updateOpenAIHandler = async () => {
 		if (ENABLE_OPENAI_API !== null) {
 			// Remove trailing slashes
@@ -413,6 +430,40 @@
 								updateConnectionsHandler();
 							}}
 							ariaLabelledbyId={labelId}
+						/>
+					</div>
+				</AdminSettingRow>
+
+				<AdminSettingRow
+					label={$i18n.t('Outbound User-Agent')}
+					description={$i18n.t(
+						'User-Agent sent with every model request (chat and API keys). Pick a preset or type a custom value.'
+					)}
+					let:labelId
+				>
+					<div class="flex w-full flex-col gap-2">
+						<select
+							class="w-full rounded-lg bg-transparent px-3 py-1.5 text-sm outline-hidden"
+							value={matchUserAgentPreset(connectionsConfig.GLOBAL_USER_AGENT ?? '')}
+							on:change={(e) => {
+								const preset = USER_AGENT_PRESETS.find((p) => p.id === e.target.value);
+								if (preset) connectionsConfig.GLOBAL_USER_AGENT = preset.value;
+								updateConnectionsHandler();
+							}}
+							aria-labelledby={labelId}
+						>
+							{#each USER_AGENT_PRESETS as preset}
+								<option value={preset.id}>{preset.label}</option>
+							{/each}
+							<option value="custom">{$i18n.t('Custom')}</option>
+						</select>
+
+						<input
+							class="w-full rounded-lg bg-transparent px-3 py-1.5 text-sm outline-hidden"
+							placeholder={$i18n.t('e.g. claude-cli/2.0.1 (external, cli)')}
+							bind:value={connectionsConfig.GLOBAL_USER_AGENT}
+							on:change={() => updateConnectionsHandler()}
+							autocomplete="off"
 						/>
 					</div>
 				</AdminSettingRow>
