@@ -402,6 +402,11 @@ def convert_output_to_messages(
                 message['thinking'] = '\n'.join(pending_reasoning)
             else:
                 message['reasoning_content'] = '\n'.join(pending_reasoning)
+        elif reasoning_format == 'reasoning_content':
+            # Reasoning models (e.g. DeepSeek) require the field to be present
+            # on every earlier assistant message, even those without stored
+            # reasoning. An empty string satisfies the requirement.
+            message['reasoning_content'] = ''
 
         if pending_reasoning_details:
             message['reasoning_details'] = pending_reasoning_details

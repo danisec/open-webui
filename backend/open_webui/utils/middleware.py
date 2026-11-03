@@ -2435,6 +2435,15 @@ def process_messages_with_output(
         clean_message = dict(message)
         for key in ('id', 'output', 'model', 'contextSummary', 'context_summary', 'usage', 'meta'):
             clean_message.pop(key, None)
+        # Reasoning models (e.g. DeepSeek) require `reasoning_content` on every
+        # earlier assistant message. Echo an empty string for messages that have
+        # no stored reasoning so the field is present (the upstream accepts "").
+        if (
+            reasoning_format == 'reasoning_content'
+            and clean_message.get('role') == 'assistant'
+            and 'reasoning_content' not in clean_message
+        ):
+            clean_message['reasoning_content'] = ''
         processed.append(clean_message)
         processed.extend(speech)
 
