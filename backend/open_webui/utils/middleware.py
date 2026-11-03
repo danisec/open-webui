@@ -2326,21 +2326,46 @@ async def load_messages_from_db(chat_id: str, message_id: str) -> Optional[list[
     ]
 
 
-def get_reasoning_format(model: dict) -> str | None:
+def get_reasoning_format(model: dict, messages: list[dict] | None = None) -> str | None:
     """
     Determine how reasoning should be included in reconstructed messages.
 
     Returns:
         'thinking': Ollama expects reasoning in the native thinking field.
         'think_tags': wrap reasoning in <think> tags inside content.
-        'reasoning_content': llama.cpp supports reasoning_content as a top-level field.
-        None: skip reasoning (safe default for strict providers).
+        'reasoning_content': sent as a top-level field (llama.cpp, and reasoning
+            models such as DeepSeek that require earlier assistant reasoning to
+            be echoed back, otherwise the request fails with
+            "Missing required parameter: messages[N].reasoning_content").
+        None: skip reasoning (safe default for strict providers whose models do
+            not produce reasoning, so no earlier reasoning needs echoing).
+
+    ``messages`` is optional. When supplied and any earlier assistant message
+    carries stored reasoning, the model is treated as a reasoning model and
+    'reasoning_content' is returned even for providers that would otherwise get
+    None, so the reasoning is echoed back as the upstream requires.
     """
     provider = model.get('provider', '')
     if model.get('owned_by') == 'ollama':
         return 'thinking'
     if provider == 'llama.cpp':
         return 'reasoning_content'
+
+    # Reasoning models (e.g. DeepSeek) require the reasoning of every earlier
+    # assistant message to be echoed back as `reasoning_content`, otherwise the
+    # upstream rejects the request. Detect them by the presence of stored
+    # reasoning in the conversation history rather than by name, so we only send
+    # the field when it is actually needed (avoiding unknown-parameter errors on
+    # strict providers).
+    if messages:
+        for message in messages:
+            if not isinstance(message, dict) or message.get('role') != 'assistant':
+                continue
+            output = message.get('output')
+            if isinstance(output, list) and any(
+                isinstance(item, dict) and item.get('type') == 'reasoning' for item in output
+            ):
+                return 'reasoning_content'
     return None
 
 
@@ -2615,7 +2640,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
     form_data['messages'] = process_messages_with_output(
         form_data.get('messages', []),
-        reasoning_format=get_reasoning_format(model),
+        reasoning_format=get_reasoning_format(model, form_data.get('messages', [])),
         include_file_context=metadata['include_file_context'],
     )
     form_data['messages'] = sanitize_tool_pairs(form_data['messages'])
@@ -3430,7 +3455,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         if assistant_message.get('model') != model['id'] and isinstance(assistant_message.get('output'), list):
             assistant_message['output'] = strip_reasoning_details(assistant_message['output'])
         form_data['messages'].extend(
-            process_messages_with_output([assistant_message], reasoning_format=get_reasoning_format(model))
+            process_messages_with_output([assistant_message], reasoning_format=get_reasoning_format(model, [assistant_message]))
         )
         await convert_url_images_to_base64(form_data, user=user)
 
@@ -3594,7 +3619,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
         'messages': copy.deepcopy(
             [
                 *form_data['messages'],
-                *process_messages_with_output([assistant_message], reasoning_format=get_reasoning_format(model)),
+                *process_messages_with_output([assistant_message], reasoning_format=get_reasoning_format(model, [assistant_message])),
             ]
         ),
     }
