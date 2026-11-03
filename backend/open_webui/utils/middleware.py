@@ -2351,6 +2351,14 @@ def get_reasoning_format(model: dict, messages: list[dict] | None = None) -> str
     if provider == 'llama.cpp':
         return 'reasoning_content'
 
+    # Some reasoning models do not advertise themselves as such via provider or
+    # stored output in the (possibly stripped) request payload, but their
+    # upstream still requires `reasoning_content` on every earlier assistant
+    # message. Detect these by model id as well.
+    model_id = (model.get('id') or '').lower()
+    if any(token in model_id for token in ('deepseek', 'reflection', 'reasoning', 'r1')):
+        return 'reasoning_content'
+
     # Reasoning models (e.g. DeepSeek) require the reasoning of every earlier
     # assistant message to be echoed back as `reasoning_content`, otherwise the
     # upstream rejects the request. Detect them by the presence of stored
@@ -2365,6 +2373,10 @@ def get_reasoning_format(model: dict, messages: list[dict] | None = None) -> str
             if isinstance(output, list) and any(
                 isinstance(item, dict) and item.get('type') == 'reasoning' for item in output
             ):
+                return 'reasoning_content'
+            # Also detect reasoning stored directly on the message (some
+            # providers/frontend paths keep it as a top-level field).
+            if message.get('reasoning_content') not in (None, ''):
                 return 'reasoning_content'
     return None
 
@@ -2647,9 +2659,26 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         if message.get('role') == 'assistant' and message.get('model') != model['id'] and isinstance(output, list):
             message['output'] = strip_reasoning_details(output)
 
+    # Detect reasoning models from the DB-backed message chain when available,
+    # since the (possibly frontend-stripped) request payload may have lost the
+    # stored reasoning output that the detection relies on.
+    reasoning_source_messages = form_data.get('messages', [])
+    if db_messages:
+        reasoning_source_messages = db_messages
+    elif chat is not None:
+        try:
+            msgs_map = await Chats.get_messages_map_by_chat_id(chat_id)
+            current_id = chat.current_message_id or metadata.get('message_id') or metadata.get('user_message_id')
+            if msgs_map and current_id in msgs_map:
+                reasoning_source_messages = get_message_list(msgs_map, current_id)
+        except Exception:
+            pass
+    if not reasoning_source_messages:
+        reasoning_source_messages = form_data.get('messages', [])
+
     form_data['messages'] = process_messages_with_output(
         form_data.get('messages', []),
-        reasoning_format=get_reasoning_format(model, form_data.get('messages', [])),
+        reasoning_format=get_reasoning_format(model, reasoning_source_messages),
         include_file_context=metadata['include_file_context'],
     )
     form_data['messages'] = sanitize_tool_pairs(form_data['messages'])
