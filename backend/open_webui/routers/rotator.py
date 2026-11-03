@@ -147,11 +147,13 @@ async def _sync_rotator_model_ids(aliases: list[str]) -> None:
     cfg = dict(api_configs.get(key) or {})
     current = list(cfg.get('model_ids') or [])
 
-    # Ids this connection serves that are not aliases must survive the sync.
+    # The rotator connection may only serve aliases, so its model list is rebuilt
+    # from the current alias list. Stray ids (models belonging to another
+    # connection that leaked in, e.g. "howtofix/...") must NOT survive the
+    # sync: keeping them made the rotator connection advertise foreign models
+    # as its own. Rebuild from aliases only.
     previous_aliases = set(await Config.get('model_rotator.managed_aliases', []) or [])
-    keep = [m for m in current if m not in previous_aliases]
-    model_ids = [m for m in keep if m not in aliases]
-    model_ids.extend(a for a in aliases if a not in model_ids)
+    model_ids = list(dict.fromkeys(aliases))
 
     await Config.upsert({'model_rotator.managed_aliases': list(aliases)})
 
