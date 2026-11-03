@@ -153,19 +153,62 @@
 		{ value: 'all', label: 'All time' }
 	];
 
+	const toDateKey = (date: Date) => {
+		const month = `${date.getMonth() + 1}`.padStart(2, '0');
+		const day = `${date.getDate()}`.padStart(2, '0');
+		return `${date.getFullYear()}-${month}-${day}`;
+	};
+
+	/** Key of the period the user is in right now, in the browser's timezone. */
+	const currentPeriodKey = (key: PeriodKey) => {
+		const now = new Date();
+		if (key === 'month') return `${now.getFullYear()}-${`${now.getMonth() + 1}`.padStart(2, '0')}`;
+		if (key === 'week') return weekStart(toDateKey(now));
+		return toDateKey(now);
+	};
+
+	const emptyBucket = (key: string): UserUsageBucketEntry => ({
+		key,
+		start_date: 0,
+		end_date: 0,
+		messages: 0,
+		assistant_messages: 0,
+		assistant_messages_with_usage: 0,
+		chats: 0,
+		input_tokens: 0,
+		output_tokens: 0,
+		cached_tokens: 0,
+		total_tokens: 0
+	});
+
 	/**
 	 * Buckets for the selected period, or null when the server predates the
 	 * rollup. Returning null (rather than an empty array) lets the template tell
 	 * "no data" apart from "feature missing" and hide the cards instead of
 	 * rendering zeros that look like a real measurement.
+	 *
+	 * `data` is passed in rather than read from the enclosing scope: a function
+	 * that closes over `usage` hides that dependency from the compiler, so the
+	 * reactive statement only re-ran when `period` changed. On first mount it
+	 * computed against `usage === null` and the cards stayed empty until the user
+	 * clicked another tab.
+	 *
+	 * The bucket is selected by the time window that contains *now*, not by
+	 * `slice(-1)`: the server omits days with no activity, so the last row is the
+	 * last day with usage, not necessarily today. Selecting by window keeps
+	 * "Today" showing today (zero when idle) instead of relabelling yesterday.
 	 */
-	const periodBuckets = (key: PeriodKey) => {
-		const b = usage?.buckets;
+	const periodBuckets = (key: PeriodKey, data: UserUsageResponse | null) => {
+		const b = data?.buckets;
 		if (!b) return null;
-		if (key === 'today') return b.daily.slice(-1);
-		if (key === 'week') return b.weekly.slice(-1);
-		if (key === 'month') return b.monthly.slice(-1);
-		return b.monthly;
+		if (key === 'all') return b.monthly;
+
+		const rows = key === 'today' ? b.daily : key === 'week' ? b.weekly : b.monthly;
+		if (!rows?.length) return [emptyBucket(currentPeriodKey(key))];
+
+		const now = Math.floor(Date.now() / 1000);
+		const current = rows.find((row) => now >= row.start_date && now <= row.end_date);
+		return [current ?? emptyBucket(currentPeriodKey(key))];
 	};
 
 	const sumBuckets = (rows: UserUsageBucketEntry[]) => {
@@ -180,7 +223,7 @@
 		return acc;
 	};
 
-	$: activePeriod = periodBuckets(period);
+	$: activePeriod = periodBuckets(period, usage);
 	$: periodTotals = activePeriod ? sumBuckets(activePeriod) : null;
 
 	/**
@@ -190,8 +233,8 @@
 	 * reached the chat middleware, so it existed only in this table. Days are
 	 * summed from api_usage.daily, which carries the per-source breakdown.
 	 */
-	const sourceSplit = (key: PeriodKey) => {
-		const rows = usage?.api_usage?.daily;
+	const sourceSplit = (key: PeriodKey, data: UserUsageResponse | null) => {
+		const rows = data?.api_usage?.daily;
 		if (!rows?.length) return null;
 		const slice =
 			key === 'today'
@@ -213,7 +256,7 @@
 		return Object.keys(acc).length ? acc : null;
 	};
 
-	$: sourceTotals = sourceSplit(period);
+	$: sourceTotals = sourceSplit(period, usage);
 
 	const formatDate = (timestamp: number | null | undefined) => {
 		if (!timestamp) return null;
