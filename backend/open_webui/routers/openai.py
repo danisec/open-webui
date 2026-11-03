@@ -1771,7 +1771,6 @@ async def generate_chat_completion(
         for message in payload['messages']:
             if isinstance(message, dict) and message.get('role') == 'assistant' and 'reasoning_content' not in message:
                 message['reasoning_content'] = '...'
-        _dbg_log.getLogger('openai_dbg').warning('DEBUG after injection: %s', [(m.get('role'), 'reasoning_content' in m) for m in payload['messages'] if isinstance(m, dict)])
     # For Chat Completions, strip image parts from multimodal tool messages
     # (Chat Completions doesn't support images in tool content).
     if not is_responses and 'messages' in payload:
