@@ -1762,6 +1762,15 @@ async def generate_chat_completion(
         else:
             request_url = f'{url}/chat/completions'
     requested_model = payload.get('model')
+    # Reasoning models (DeepSeek, reflection/beam, ...) require
+    # `reasoning_content` on every earlier assistant message. Ensure the field
+    # is present (empty string when no reasoning is available) so direct
+    # OpenAI-compatible calls do not fail with "Missing required parameter".
+    model_lower = (requested_model or '').lower()
+    if any(tok in model_lower for tok in ('deepseek', 'reflection', 'reasoning', 'r1')) and isinstance(payload.get('messages'), list):
+        for message in payload['messages']:
+            if isinstance(message, dict) and message.get('role') == 'assistant' and 'reasoning_content' not in message:
+                message['reasoning_content'] = ''
     # For Chat Completions, strip image parts from multimodal tool messages
     # (Chat Completions doesn't support images in tool content).
     if not is_responses and 'messages' in payload:
