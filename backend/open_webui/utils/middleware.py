@@ -2455,7 +2455,10 @@ def process_messages_with_output(
             and clean_message.get('role') == 'assistant'
             and 'reasoning_content' not in clean_message
         ):
-            clean_message['reasoning_content'] = ''
+            # Some reasoning upstreams (e.g. commandcode/reflection) reject an
+            # empty string, so use a minimal placeholder when no reasoning was
+            # recorded for this assistant message.
+            clean_message['reasoning_content'] = '...'
         processed.append(clean_message)
         processed.extend(speech)
 

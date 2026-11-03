@@ -406,7 +406,10 @@ def convert_output_to_messages(
             # Reasoning models (e.g. DeepSeek) require the field to be present
             # on every earlier assistant message, even those without stored
             # reasoning. An empty string satisfies the requirement.
-            message['reasoning_content'] = ''
+            # Some reasoning upstreams (e.g. commandcode/reflection) reject an
+            # empty string, so use a minimal placeholder when no reasoning was
+            # recorded for this assistant message.
+            message['reasoning_content'] = '...'
 
         if pending_reasoning_details:
             message['reasoning_details'] = pending_reasoning_details

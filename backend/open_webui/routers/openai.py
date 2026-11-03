@@ -1767,10 +1767,11 @@ async def generate_chat_completion(
     # is present (empty string when no reasoning is available) so direct
     # OpenAI-compatible calls do not fail with "Missing required parameter".
     model_lower = (requested_model or '').lower()
-    if any(tok in model_lower for tok in ('deepseek', 'reflection', 'reasoning', 'r1')) and isinstance(payload.get('messages'), list):
+    if any(tok in model_lower for tok in ('deepseek', 'reflection', 'reasoning', 'r1', 'commandcode', 'beam')) and isinstance(payload.get('messages'), list):
         for message in payload['messages']:
             if isinstance(message, dict) and message.get('role') == 'assistant' and 'reasoning_content' not in message:
-                message['reasoning_content'] = ''
+                message['reasoning_content'] = '...'
+        _dbg_log.getLogger('openai_dbg').warning('DEBUG after injection: %s', [(m.get('role'), 'reasoning_content' in m) for m in payload['messages'] if isinstance(m, dict)])
     # For Chat Completions, strip image parts from multimodal tool messages
     # (Chat Completions doesn't support images in tool content).
     if not is_responses and 'messages' in payload:
