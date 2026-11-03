@@ -224,6 +224,30 @@ async def _connection_catalog(url: str, key: str) -> set[str]:
         return set()
 
 
+async def _connection_serves_model(url: str, key: str, model_id: str) -> bool:
+    """Whether an endpoint actually serves ``model_id``.
+
+    Some OpenAI-compatible endpoints (e.g. 100.106.8.115:12800) answer
+    /chat/completions for a model but do not implement /models listing, so
+    ``_connection_catalog`` returns an empty set and the model looks absent.
+    Probe with a tiny request so such endpoints can still be registered as an
+    upstream instead of forcing the admin to do it by hand.
+    """
+    try:
+        timeout = aiohttp.ClientTimeout(total=15, connect=10)
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+            headers = {'Authorization': f'Bearer {key}'} if key else {}
+            async with session.post(
+                f'{url.rstrip("/")}/chat/completions',
+                headers=headers,
+                json={'model': model_id, 'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 1},
+                ssl=AIOHTTP_CLIENT_SESSION_SSL,
+            ) as response:
+                return response.status == 200
+    except Exception:
+        return False
+
+
 async def _resolve_candidate_source(model_id: str) -> tuple[str | None, str]:
     """Return (upstream_name, model_id).
 
@@ -241,7 +265,13 @@ async def _resolve_candidate_source(model_id: str) -> tuple[str | None, str]:
         if default_idx is None:
             default_idx = idx
         key = keys[idx] if idx < len(keys) else ''
-        if model_id in await _connection_catalog(url, key):
+        catalog = await _connection_catalog(url, key)
+        if model_id in catalog:
+            matches.append((idx, url, key))
+            continue
+        # Endpoints that do not list models: probe with a tiny request so the
+        # model can still be resolved instead of forcing manual upstream setup.
+        if not catalog and await _connection_serves_model(url, key, model_id):
             matches.append((idx, url, key))
 
     if not matches:
