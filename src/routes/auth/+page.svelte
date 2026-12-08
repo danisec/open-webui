@@ -50,6 +50,87 @@
 
 	let submitting = false;
 
+	// --- Cloudflare Turnstile (optional bot gate for password sign-in) ---
+	$: turnstileEnabled = Boolean($config?.features?.turnstile?.enabled);
+	$: turnstileSiteKey = $config?.features?.turnstile?.site_key ?? '';
+
+	let turnstileToken = '';
+	let turnstileWidgetId: string | null = null;
+	let turnstileContainer: HTMLDivElement | null = null;
+	let turnstileScriptPromise: Promise<void> | null = null;
+
+	const loadTurnstileScript = () => {
+		if (typeof window === 'undefined') return Promise.resolve();
+		if ((window as any).turnstile) return Promise.resolve();
+		if (turnstileScriptPromise) return turnstileScriptPromise;
+
+		turnstileScriptPromise = new Promise<void>((resolve, reject) => {
+			const existing = document.querySelector<HTMLScriptElement>('script[data-turnstile]');
+			if (existing) {
+				existing.addEventListener('load', () => resolve());
+				existing.addEventListener('error', () => reject(new Error('turnstile script failed')));
+				return;
+			}
+			const script = document.createElement('script');
+			script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+			script.async = true;
+			script.defer = true;
+			script.dataset.turnstile = 'true';
+			script.onload = () => resolve();
+			script.onerror = () => reject(new Error('turnstile script failed'));
+			document.head.appendChild(script);
+		});
+
+		return turnstileScriptPromise;
+	};
+
+	const renderTurnstile = async () => {
+		if (!turnstileEnabled || !turnstileSiteKey || !turnstileContainer) return;
+		if (turnstileWidgetId) return;
+
+		try {
+			await loadTurnstileScript();
+		} catch (error) {
+			console.error(error);
+			return;
+		}
+
+		const ts = (window as any).turnstile;
+		if (!ts || typeof ts.render !== 'function') return;
+
+		turnstileWidgetId = ts.render(turnstileContainer, {
+			sitekey: turnstileSiteKey,
+			theme: document.documentElement.classList.contains('dark') ? 'dark' : 'light',
+			appearance: 'interaction-only',
+			callback: (token: string) => {
+				turnstileToken = token;
+			},
+			'expired-callback': () => {
+				turnstileToken = '';
+			},
+			'error-callback': () => {
+				turnstileToken = '';
+			}
+		});
+	};
+
+	const resetTurnstile = () => {
+		turnstileToken = '';
+		const ts = (window as any).turnstile;
+		if (ts && turnstileWidgetId) {
+			try {
+				ts.reset(turnstileWidgetId);
+			} catch {
+				// widget may already be gone
+			}
+		}
+	};
+
+	$: if (turnstileEnabled && loaded && mode === 'signin') {
+		// Render after the container is bound to the DOM.
+		queueMicrotask(() => renderTurnstile());
+	}
+
 	const labelClass = 'mb-1 block text-xs text-base-800 dark:text-base-200';
 	const inputClass =
 		'h-7 w-full rounded-lg border border-base-100/50 bg-base-50/40 px-2 text-xs text-base-700 outline-hidden transition-colors placeholder:text-base-300 focus:border-blue-400 dark:border-base-0/[0.04] dark:bg-base-0/[0.03] dark:text-base-300 dark:placeholder:text-base-700 dark:focus:border-blue-500';
@@ -107,10 +188,20 @@
 	};
 
 	const signInHandler = async () => {
-		const sessionUser = await userSignIn(email, password).catch((error) => {
+		if (turnstileEnabled && !turnstileToken) {
+			toast.error($i18n.t('Please complete the verification challenge.'));
+			return;
+		}
+
+		const sessionUser = await userSignIn(email, password, turnstileToken).catch((error) => {
 			toast.error(`${error}`);
 			return null;
 		});
+
+		if (!sessionUser) {
+			// Token is single-use: ask for a fresh challenge after a failed attempt.
+			resetTurnstile();
+		}
 
 		await setSessionUser(sessionUser);
 	};
@@ -441,6 +532,12 @@
 											</div>
 										{/if}
 									</div>
+
+									{#if turnstileEnabled && mode === 'signin'}
+										<div class="mt-4 flex justify-center">
+											<div bind:this={turnstileContainer}></div>
+										</div>
+									{/if}
 
 									<button
 										class="mt-5 {primaryButtonClass}"
