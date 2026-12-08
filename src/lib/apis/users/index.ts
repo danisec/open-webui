@@ -721,6 +721,24 @@ export type UserUsageBucketEntry = {
 	total_tokens: number;
 };
 
+export type UserUsageSourceTotals = {
+	requests: number;
+	input_tokens: number;
+	output_tokens: number;
+	cached_tokens: number;
+	total_tokens: number;
+};
+
+export type UserUsageApiDay = {
+	date: string;
+	requests: number;
+	input_tokens: number;
+	output_tokens: number;
+	cached_tokens: number;
+	total_tokens: number;
+	by_source: Record<string, { requests: number; total_tokens: number }>;
+};
+
 export type UserUsageResponse = {
 	totals: {
 		lifetime_tokens: number;
@@ -780,6 +798,17 @@ export type UserUsageResponse = {
 		assistant_messages_with_usage: number;
 		coverage_ratio: number;
 	};
+	// From the api_usage table, the only record of API-key and machine traffic.
+	// 'chat' rows there are a one-time backfill; live chat figures come from buckets.
+	api_usage?: {
+		requests: number;
+		input_tokens: number;
+		output_tokens: number;
+		cached_tokens: number;
+		total_tokens: number;
+		by_source: Record<string, UserUsageSourceTotals>;
+		daily: UserUsageApiDay[];
+	} | null;
 };
 
 export const getUserUsage = async (

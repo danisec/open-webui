@@ -18,7 +18,13 @@
 	import UserSettingSection from './UserSettingSection.svelte';
 	import UserSettingRow from './UserSettingRow.svelte';
 	import UsageExportCard from './UsageExportCard.svelte';
-	import { cacheRate, periodBuckets, sumBuckets, type PeriodKey } from './usagePeriods';
+	import {
+		cacheRate,
+		periodBuckets,
+		sourceSplit,
+		sumBuckets,
+		type PeriodKey
+	} from './usagePeriods';
 
 	const { saveAs } = fileSaver;
 	const i18n: Writable<any> = getContext('i18n');
@@ -70,6 +76,7 @@
 	$: activePeriod = periodBuckets(period, usage);
 	$: periodTotals = activePeriod ? sumBuckets(activePeriod) : null;
 	$: periodCacheRate = periodTotals ? cacheRate(periodTotals) : null;
+	$: sourceTotals = sourceSplit(period, usage);
 	$: tokensSince =
 		usage?.coverage?.first_usage_at && (usage.coverage.coverage_ratio ?? 100) < 100
 			? formatDate(usage.coverage.first_usage_at)
@@ -163,6 +170,9 @@
 		{ value: 'month', label: 'This month' },
 		{ value: 'all', label: 'All time' }
 	];
+
+	// $i18n.t('API key'); $i18n.t('Machine'); $i18n.t('Chat');
+	const sourceLabels: Record<string, string> = { api: 'API key', machine: 'Machine', chat: 'Chat' };
 
 	const formatDate = (timestamp: number | null | undefined) =>
 		timestamp
@@ -429,6 +439,29 @@
 						<div class="mt-2 text-[0.6875rem] text-base-500 dark:text-base-400">
 							{$i18n.t('Cached tokens are part of the input, not extra')}:
 							{formatNumber(periodTotals.cached_tokens)}
+						</div>
+					{/if}
+
+					{#if sourceTotals}
+						<div class="mt-3">
+							<div class="mb-1.5 text-[0.6875rem] text-base-500 dark:text-base-400">
+								{$i18n.t('By entry point')}
+							</div>
+							<div class="flex flex-wrap gap-x-6 gap-y-1 text-[0.6875rem]">
+								{#each Object.entries(sourceTotals) as [source, value]}
+									<div class="flex items-baseline gap-1.5">
+										<span class="text-base-500 dark:text-base-400">
+											{sourceLabels[source] ? $i18n.t(sourceLabels[source]) : source}
+										</span>
+										<span class="text-base-900 dark:text-base-0">
+											{formatNumber(value.total_tokens)}
+										</span>
+										<span class="text-base-500 dark:text-base-400">
+											({value.requests.toLocaleString()})
+										</span>
+									</div>
+								{/each}
+							</div>
 						</div>
 					{/if}
 				{/if}

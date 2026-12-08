@@ -18,6 +18,7 @@ from open_webui.constants import ERROR_MESSAGES
 from open_webui.events import EVENTS, publish_event
 from open_webui.env import ENABLE_PROFILE_IMAGE_URL_FORWARDING, PROFILE_IMAGE_ALLOWED_MIME_TYPES, STATIC_DIR
 from open_webui.internal.db import get_async_session
+from open_webui.models.api_usage import ApiUsage
 from open_webui.models.auths import ApiKey, Auths
 from open_webui.models.config import Config
 from open_webui.models.chat_messages import ChatMessages
@@ -426,6 +427,31 @@ class UserUsageCoverage(BaseModel):
     coverage_ratio: float = 0
 
 
+class UserUsageSourceSplit(BaseModel):
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+
+
+class UserUsageApiUsage(BaseModel):
+    """Totals from the api_usage table, the only record of API-key and machine traffic.
+
+    'chat' rows there are a one-time backfill of chat_message history; live chat
+    traffic keeps landing in chat_message only, so the panel reads chat figures
+    from the buckets and the other sources from here.
+    """
+
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+    by_source: dict[str, UserUsageSourceSplit] = Field(default_factory=dict)
+    daily: list[dict] = Field(default_factory=list)
+
+
 class UserUsageResponse(BaseModel):
     totals: UserUsageTotals
     heatmap: list[UserUsageHeatmapEntry]
@@ -439,6 +465,7 @@ class UserUsageResponse(BaseModel):
     buckets: UserUsageBuckets = Field(default_factory=UserUsageBuckets)
     cache: UserUsageCacheStats = Field(default_factory=UserUsageCacheStats)
     coverage: UserUsageCoverage = Field(default_factory=UserUsageCoverage)
+    api_usage: Optional[UserUsageApiUsage] = None
 
 
 def _week_start(date: datetime) -> datetime:
@@ -980,6 +1007,18 @@ async def get_user_usage_by_session_user(
     )
     usage_tz = _usage_timezone(user.timezone)
 
+    # api_usage is the only record of API-key and machine traffic. Read apart so a
+    # database whose migration has not run still serves the panel from chat_message.
+    api_usage = None
+    try:
+        api_totals = await ApiUsage.get_user_totals(user.id, db=db)
+        api_usage = UserUsageApiUsage(
+            **api_totals,
+            daily=await ApiUsage.get_user_daily(user.id, period_start, period_end, timezone=user.timezone, db=db),
+        )
+    except Exception as exc:
+        log.warning(f'api_usage unavailable, falling back to chat_message only: {exc}')
+
     streaks = _calculate_streaks(heatmap)
     total_messages = period_summary.get('messages', 0)
     total_chats = chat_stats.get('total_chats', 0)
@@ -1027,6 +1066,7 @@ async def get_user_usage_by_session_user(
         ),
         cache=UserUsageCacheStats(**_cache_stats(usage_buckets)),
         coverage=UserUsageCoverage(**_coverage(usage_buckets, usage_tz)),
+        api_usage=api_usage,
     )
 
 

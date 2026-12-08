@@ -5,6 +5,7 @@ import {
 	cacheRate,
 	currentPeriodKey,
 	periodBuckets,
+	sourceSplit,
 	sumBuckets,
 	weekStartKey
 } from './usagePeriods';
@@ -97,5 +98,58 @@ describe('cacheRate', () => {
 		const row = bucket('k', 400, { cached_tokens: 100 }) as Partial<UserUsageBucketEntry>;
 		delete row.prompt_tokens;
 		expect(cacheRate(sumBuckets([row as UserUsageBucketEntry]))).toBe(25);
+	});
+});
+
+describe('sourceSplit', () => {
+	const apiDay = (date: string, bySource: Record<string, number>) => ({
+		date,
+		requests: 0,
+		input_tokens: 0,
+		output_tokens: 0,
+		cached_tokens: 0,
+		total_tokens: 0,
+		by_source: Object.fromEntries(
+			Object.entries(bySource).map(([source, tokens]) => [
+				source,
+				{ requests: 1, total_tokens: tokens }
+			])
+		)
+	});
+
+	const data = {
+		buckets: {
+			daily: [bucket('2026-10-28', 40)],
+			weekly: [bucket('2026-10-26', 90)],
+			monthly: [bucket('2026-10', 200)]
+		},
+		api_usage: {
+			daily: [
+				apiDay('2026-09-30', { api: 1000, chat: 7 }),
+				apiDay('2026-10-21', { api: 100 }),
+				apiDay('2026-10-27', { api: 10, machine: 5, chat: 999 }),
+				apiDay('2026-10-28', { api: 1 })
+			]
+		}
+	} as unknown as UserUsageResponse;
+
+	it('keeps only days inside the period and takes chat from the buckets', () => {
+		expect(sourceSplit('week', data, NOW)).toEqual({
+			api: { requests: 2, total_tokens: 11 },
+			machine: { requests: 1, total_tokens: 5 },
+			chat: { requests: 1, total_tokens: 90 }
+		});
+		expect(sourceSplit('today', data, NOW)?.api.total_tokens).toBe(1);
+		expect(sourceSplit('month', data, NOW)?.api.total_tokens).toBe(111);
+		expect(sourceSplit('all', data, NOW)?.api.total_tokens).toBe(1111);
+	});
+
+	it('is null when only chat was used', () => {
+		const chatOnly = {
+			...data,
+			api_usage: { daily: [apiDay('2026-10-28', { chat: 5 })] }
+		} as unknown as UserUsageResponse;
+		expect(sourceSplit('today', chatOnly, NOW)).toBeNull();
+		expect(sourceSplit('today', null, NOW)).toBeNull();
 	});
 });

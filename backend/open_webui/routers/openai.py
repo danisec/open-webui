@@ -84,6 +84,7 @@ from open_webui.utils.session_pool import (
     get_session,
     stream_wrapper,
 )
+from open_webui.utils.usage_recorder import UsageRecorder
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1808,6 +1809,16 @@ async def generate_chat_completion(
 
     payload = JSONCodec.dumps(payload)
 
+    # API-key and machine-tunnel calls never reach chat_message; book them in api_usage.
+    usage_recorder = UsageRecorder(
+        request,
+        user.id,
+        model_id=form_data.get('model'),
+        provider=api_config.get('provider') or urlparse(url or '').hostname,
+        endpoint='responses' if is_responses else 'chat/completions',
+        metadata=metadata,
+    )
+
     r = None
     streaming = False
     response = None
@@ -1841,6 +1852,7 @@ async def generate_chat_completion(
                     r.status,
                     error_body[:1000],
                 )
+                await usage_recorder.failure(f'HTTP {r.status}: {error_body}')
                 try:
                     error_json = JSONCodec.loads(error_body)
                     await publish_model_provider_request_failed(
@@ -1873,7 +1885,7 @@ async def generate_chat_completion(
 
             streaming = True
             return StreamingResponse(
-                stream_wrapper(r, relay),
+                usage_recorder.wrap(stream_wrapper(r, relay)),
                 status_code=r.status,
                 headers=_clean_proxy_headers(r.headers),
             )
@@ -1896,6 +1908,7 @@ async def generate_chat_completion(
                     requested_model=requested_model,
                     upstream_error=response,
                 )
+                await usage_recorder.failure(f'HTTP {r.status}: {response}')
                 if isinstance(response, (dict, list)):
                     return JSONResponse(status_code=r.status, content=response, headers=retry_headers)
                 else:
@@ -1905,9 +1918,11 @@ async def generate_chat_completion(
             if is_responses and isinstance(response, dict):
                 response = convert_responses_result(response)
 
+            await usage_recorder.record(response.get('usage') if isinstance(response, dict) else None)
             return response
     except Exception as e:
         log.exception(e)
+        await usage_recorder.failure(f'{type(e).__name__}: {e}')
 
         raise HTTPException(
             status_code=r.status if r else 500,

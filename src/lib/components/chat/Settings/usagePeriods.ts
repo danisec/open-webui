@@ -97,3 +97,46 @@ export const cacheRate = (totals: PeriodTotals): number | null => {
 	const rate = (Math.min(totals.cached_tokens, totals.prompt_tokens) / totals.prompt_tokens) * 100;
 	return Math.round(rate * 10) / 10;
 };
+
+export type SourceTotals = Record<string, { requests: number; total_tokens: number }>;
+
+const inPeriod = (dateKey: string, period: PeriodKey, now: Date) => {
+	if (period === 'all') return true;
+	if (period === 'week') return weekStartKey(dateKey) === currentPeriodKey('week', now);
+	if (period === 'month') return dateKey.slice(0, 7) === currentPeriodKey('month', now);
+	return dateKey === currentPeriodKey('today', now);
+};
+
+/**
+ * Tokens and requests per entry point for the selected period, or null when only chat was used.
+ *
+ * Chat comes from the period buckets (chat_message, live). The api_usage table's own
+ * 'chat' rows are a one-time backfill, so they are skipped rather than shown as a
+ * chat figure that stops growing after the upgrade.
+ */
+export const sourceSplit = (
+	period: PeriodKey,
+	data: UserUsageResponse | null,
+	now: Date = new Date()
+): SourceTotals | null => {
+	const totals: SourceTotals = {};
+	for (const row of data?.api_usage?.daily ?? []) {
+		if (!inPeriod(row.date, period, now)) continue;
+		for (const [source, value] of Object.entries(row.by_source ?? {})) {
+			if (source === 'chat') continue;
+			const entry = (totals[source] ??= { requests: 0, total_tokens: 0 });
+			entry.requests += value.requests ?? 0;
+			entry.total_tokens += value.total_tokens ?? 0;
+		}
+	}
+	if (!Object.keys(totals).length) return null;
+
+	const chat = periodBuckets(period, data, now);
+	if (chat) {
+		totals.chat = {
+			requests: chat.reduce((sum, row) => sum + (row.assistant_messages ?? 0), 0),
+			total_tokens: sumBuckets(chat).total_tokens
+		};
+	}
+	return totals;
+};
