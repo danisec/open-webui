@@ -68,7 +68,13 @@
 		isRasterImageContentType
 	} from '$lib/utils';
 	import { uploadFile } from '$lib/apis/files';
-	import { filesystemFile, getCwd, templatesApi, uploadNewFileToMachine } from '$lib/apis/machines';
+	import {
+		filesystemFile,
+		getCwd,
+		getLightragUploadStatus,
+		templatesApi,
+		uploadNewFileToMachine
+	} from '$lib/apis/machines';
 	import { isSavedChatId } from '$lib/utils/chatId';
 	import { generateAutoCompletion } from '$lib/apis';
 	import { deleteFileById } from '$lib/apis/files';
@@ -1128,6 +1134,7 @@
 	const attachedFiles = writable<any[]>([]);
 	$: attachedFiles.set(files);
 	onDestroy(() => {
+		if (indexPollTimer) clearTimeout(indexPollTimer);
 		attachedFiles.set([]);
 		if ($embed?.file?.attachedFiles === attachedFiles) embed.set(null);
 	});
@@ -1638,6 +1645,72 @@
 	const onBlur = () => {
 		shiftKey = false;
 	};
+
+	// LightRAG indexing of machine uploads: the server forwards each upload in the
+	// background; poll its status while a file is still being indexed. A file shows a
+	// state only once LightRAG reports one, so nothing claims "Indexing" when it is off.
+	let indexPollTimer: ReturnType<typeof setTimeout> | null = null;
+	let indexPollStarted = 0;
+	// Paths a poll has already covered, so a file LightRAG never reports is not re-polled forever.
+	const indexTracked = new Set<string>();
+	const INDEX_POLL_MS = 15000;
+	const INDEX_FIRST_POLL_MS = 3000;
+	const INDEX_UNKNOWN_MAX_MS = 2 * 60 * 1000;
+	const INDEX_POLL_MAX_MS = 60 * 60 * 1000;
+
+	const lightragStateOf = (status: string): '' | 'indexing' | 'indexed' | 'failed' => {
+		if (status === 'processed') return 'indexed';
+		if (status === 'failed') return 'failed';
+		if (['processing', 'pending', 'parsing', 'analyzing'].includes(status)) return 'indexing';
+		return '';
+	};
+
+	const awaitingIndex = (file: any) =>
+		file?.type === 'filesystem' &&
+		file?.status === 'uploaded' &&
+		typeof file?.path === 'string' &&
+		file?.indexStatus !== 'indexed' &&
+		file?.indexStatus !== 'failed';
+
+	const refreshIndexStatus = async () => {
+		const pending = files.filter(awaitingIndex);
+		if (!pending.length) {
+			indexPollTimer = null;
+			return;
+		}
+
+		const statuses = await getLightragUploadStatus(
+			localStorage.token,
+			pending.map((file) => file.path)
+		);
+		// In place: an upload still in flight holds its own reference to its file item.
+		for (const file of files) {
+			if (!awaitingIndex(file) || !(file.path in statuses)) continue;
+			file.indexStatus = lightragStateOf(statuses[file.path].status) || file.indexStatus;
+		}
+		files = files;
+
+		const elapsed = Date.now() - indexPollStarted;
+		const indexing = files.some((file) => awaitingIndex(file) && file.indexStatus === 'indexing');
+		if (
+			(indexing && elapsed < INDEX_POLL_MAX_MS) ||
+			(files.some(awaitingIndex) && elapsed < INDEX_UNKNOWN_MAX_MS)
+		) {
+			indexPollTimer = setTimeout(refreshIndexStatus, INDEX_POLL_MS);
+		} else {
+			indexPollTimer = null;
+		}
+	};
+
+	const startIndexPolling = (pending: any[]) => {
+		if (!pending.length) return;
+		pending.forEach((file) => indexTracked.add(file.path));
+		indexPollStarted = Date.now();
+		if (indexPollTimer) clearTimeout(indexPollTimer);
+		indexPollTimer = setTimeout(refreshIndexStatus, INDEX_FIRST_POLL_MS);
+	};
+
+	$: startIndexPolling(files.filter((file) => awaitingIndex(file) && !indexTracked.has(file.path)));
 
 	onMount(() => {
 		suggestions = [
@@ -2338,6 +2411,7 @@
 												name={file.name}
 												type={file.type}
 												size={file?.size}
+												indexStatus={file?.indexStatus ?? ''}
 												loading={file.status === 'uploading'}
 												dismissible={true}
 												edit={true}

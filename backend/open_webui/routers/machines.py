@@ -34,6 +34,7 @@ from open_webui.utils.tether import RelayInterrupted, get_machine_connections
 from open_webui.utils.headers import bearer_auth_header, normalize_bearer_token
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.machines import MachineError, managed, local as local_machines, ssh as ssh_machines
+from open_webui.utils.machines import lightrag
 from open_webui.utils.machines.managed import describe
 from open_webui.utils.machines import (
     has_machine_access,
@@ -533,6 +534,18 @@ async def browser_ws(ws: WebSocket, server_id: str, sid: str, browser_token: str
             await ws.close(code=1011)
 
 
+def machine_display_name(connection: dict, user) -> str:
+    """Admins keep the configured label; others get it without a trailing "(…)" note.
+
+    Admin-configured names carry deployment notes in parentheses (which host,
+    whose workspace) that mean nothing to the user picking a machine.
+    """
+    name = (connection.get('name') or '').strip()
+    if user.role == 'admin' or connection.get('owner_id'):
+        return name
+    return re.sub(r'\s*\([^)]*\)\s*$', '', name).strip() or name
+
+
 @router.get('/')
 async def list_machines(request: Request, user=Depends(get_verified_user)):
     """Return terminal servers the authenticated user has access to."""
@@ -546,7 +559,7 @@ async def list_machines(request: Request, user=Depends(get_verified_user)):
         {
             'id': connection.get('id', ''),
             'url': '' if connection.get('owner_id') else connection.get('url', ''),
-            'name': connection.get('name', ''),
+            'name': machine_display_name(connection, user),
             'template_id': connection.get('template_id'),
             'scope': connection.get('scope'),
             'config': {'chat_uploads': machine_chat_uploads(connection)},
@@ -581,6 +594,18 @@ async def check_machine_access(request: Request, form_data: AccessCheckForm, use
             )
         ]
     }
+
+
+@router.get('/lightrag/status')
+async def lightrag_upload_status(paths: str = '', user=Depends(get_verified_user)):
+    """LightRAG indexing status of the caller's own uploads; the workspace is always the caller's id.
+
+    Registered before the /{server_id}/{path:path} proxy, which would otherwise take it.
+    """
+    if not ENABLE_TOOL_SERVERS:
+        return {}
+    requested = [p.strip() for p in paths.split(',') if p.strip().startswith('/')][:50]
+    return await lightrag.lightrag_status_for_paths(user.id, requested)
 
 
 PROXY_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']
@@ -717,6 +742,10 @@ async def _proxy_machine(server_id, path, request, user, *, context, browser_aut
     try:
         has_body = 'content-length' in request.headers or 'transfer-encoding' in request.headers
         body = request.stream() if has_body else None
+        # LightRAG auto-index: copy an upload's body on its way to the machine.
+        upload_copy = lightrag.capture_upload(request, safe_path) if body is not None else None
+        if upload_copy:
+            body = upload_copy.tee(body)
 
         upstream_response = await session.request(
             method=request.method,
@@ -793,7 +822,16 @@ async def _proxy_machine(server_id, path, request, user, *, context, browser_aut
         await upstream_response.release()
         await session.close()
 
-        return Response(content=response_body, status_code=status_code, headers=filtered_headers)
+        background = await lightrag.after_proxy(
+            request,
+            safe_path,
+            status_code,
+            response_body,
+            user_id=user.id,
+            chat_id=session_id,
+            upload=upload_copy,
+        )
+        return Response(content=response_body, status_code=status_code, headers=filtered_headers, background=background)
 
     except ClientDisconnect:
         await session.close()

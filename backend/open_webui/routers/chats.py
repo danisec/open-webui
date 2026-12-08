@@ -7,6 +7,7 @@ from uuid import uuid4
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
+from open_webui.utils.machines.lightrag import filesystem_upload_paths
 from open_webui.utils.machines import (
     get_folder_directory,
     machine_id_of,
@@ -1968,6 +1969,17 @@ async def delete_chat_by_id(
     # deleting the chat to prevent orphaned requests.
     await stop_item_runs(request.app.state.redis, id)
 
+    # Machine (filesystem) uploads live only in the user's workspace. Read their paths
+    # before the rows go, for the chat.deleted cleanup: from chat_message, where
+    # messages live now, and from any history still kept in the chat JSON.
+    legacy_history = ((chat.chat or {}).get('history') or {}).get('messages') or {}
+    terminal_paths = filesystem_upload_paths(
+        [
+            *({'files': files} for files in await ChatMessages.get_message_files_by_chat_id(id, db=db)),
+            *(legacy_history.values() if isinstance(legacy_history, dict) else []),
+        ]
+    )
+
     # Delete first so stopped sub-agents have no chat to report back to.
     if user.role == 'admin':
         result = await Chats.delete_chat_by_id(id, db=db)
@@ -1985,7 +1997,8 @@ async def delete_chat_by_id(
             EVENTS.CHAT_DELETED,
             actor=user,
             subject_id=id,
-            data={'owner_id': chat.user_id},
+            # terminal_paths: consumed by the chat_file_cleanup event function.
+            data={'owner_id': chat.user_id, 'terminal_paths': terminal_paths},
         )
     return result
 

@@ -464,6 +464,14 @@ class ChatMessageTable:
             messages = result.scalars().all()
             return [ChatMessageModel.model_validate(message) for message in messages]
 
+    async def get_message_files_by_chat_id(self, chat_id: str, db: Optional[AsyncSession] = None) -> list[list]:
+        """The `files` lists of a chat's messages, without loading their content."""
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                select(ChatMessage.files).filter(ChatMessage.chat_id == chat_id, ChatMessage.files.isnot(None))
+            )
+            return [files for files in result.scalars().all() if isinstance(files, list)]
+
     # DB column names that differ from the JSON message keys.
     DB_TO_JSON_KEY_MAP = {
         'parent_id': 'parentId',

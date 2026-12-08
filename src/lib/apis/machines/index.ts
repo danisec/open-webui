@@ -292,6 +292,27 @@ export const getMachines = async (token: string): Promise<MachineServer[]> => {
 	return res.json().catch(() => []);
 };
 
+export type LightragUploadStatus = {
+	status: string;
+	chunks: number | null;
+	error: string | null;
+	updated_at?: string | null;
+};
+
+/** LightRAG indexing status of the caller's own machine uploads, keyed by path. */
+export const getLightragUploadStatus = async (
+	token: string,
+	paths: string[]
+): Promise<Record<string, LightragUploadStatus>> => {
+	if (!paths.length) return {};
+	const res = await fetch(
+		`${WEBUI_API_BASE_URL}/machines/lightrag/status?paths=${encodeURIComponent(paths.join(','))}`,
+		{ headers: { Authorization: `Bearer ${token}` } }
+	).catch(() => null);
+	if (!res || !res.ok) return {};
+	return res.json().catch(() => ({}));
+};
+
 export type AccessPrincipal = { principal_type: 'user' | 'group'; principal_id: string };
 
 /** The given users and groups that cannot use a machine. */
