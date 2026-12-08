@@ -32,7 +32,7 @@
 		importModels,
 		testModelConnection
 	} from '$lib/apis/models';
-	import { copyToClipboard } from '$lib/utils';
+	import { copyToClipboard, getModelAlias } from '$lib/utils';
 	import { updateUserSettings } from '$lib/apis/users';
 
 	import { getBackendConfig, getModels } from '$lib/apis';
@@ -662,7 +662,9 @@
 
 	const copyLinkHandler = async (model) => {
 		const baseUrl = window.location.origin;
-		const res = await copyToClipboard(`${baseUrl}/?model=${encodeURIComponent(model.id)}`);
+		const res = await copyToClipboard(
+			`${baseUrl}/?model=${encodeURIComponent(getModelAlias(model.id))}`
+		);
 
 		if (res) {
 			toast.success($i18n.t('Copied link to clipboard'));

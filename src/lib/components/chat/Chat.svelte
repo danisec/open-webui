@@ -89,6 +89,7 @@
 		resolveDefaultModelIds,
 		convertMessagesToHistory,
 		copyToClipboard,
+		getModelAlias,
 		getMessageContentParts,
 		createMessagesList,
 		getDeepestChildId,
@@ -3346,20 +3347,24 @@
 			}
 		};
 
+		// Share links carry a model alias (last id segment); older links carry the full id.
+		const resolveModelIdFromUrl = (value: string) => {
+			if (value.startsWith('agent:') || ($models ?? []).some((m) => m.id === value)) return value;
+			const aliasMatches = ($models ?? []).filter((m) => getModelAlias(m.id) === value);
+			return aliasMatches.length === 1 ? aliasMatches[0].id : null;
+		};
+
 		if (searchParams.get('models') || searchParams.get('model')) {
 			const urlModels = (searchParams.get('models') || searchParams.get('model') || '')?.split(',');
+			const resolvedModels = urlModels
+				.map((value) => resolveModelIdFromUrl(value))
+				.filter((id): id is string => Boolean(id));
 
-			if (urlModels.length === 1) {
-				if (!($models ?? []).find((m) => m.id === urlModels[0])) {
-					// Model not found; open model selector and prefill
-					modelSearch = urlModels[0];
-				} else {
-					// Model found; set it as selected
-					selectedModels = urlModels;
-				}
-			} else {
-				// Multiple models; set as selected
-				selectedModels = urlModels;
+			if (urlModels.length === 1 && resolvedModels.length === 0) {
+				// Unknown or ambiguous model; open model selector and prefill
+				modelSearch = urlModels[0];
+			} else if (resolvedModels.length > 0) {
+				selectedModels = resolvedModels;
 			}
 
 			// Unavailable models filtering

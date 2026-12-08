@@ -15,6 +15,7 @@
 	import { config, pinnedModels, settings, showSettings, user, visibleControls } from '$lib/stores';
 	import GlobeAlt from '$lib/components/icons/GlobeAlt.svelte';
 	import { isMachine } from '$lib/utils/machines';
+	import { getModelAlias } from '$lib/utils';
 
 	const i18n = getContext('i18n');
 
@@ -194,7 +195,7 @@
 						e.preventDefault();
 
 						window.open(
-							`https://openwebui.com/models?q=${encodeURIComponent(model?.id ?? '')}`,
+							`https://openwebui.com/models?q=${encodeURIComponent(getModelAlias(model?.id ?? ''))}`,
 							'_blank'
 						);
 						show = false;

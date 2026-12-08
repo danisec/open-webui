@@ -1258,6 +1258,11 @@ export const extractSentencesForAudio = (text: string) => {
 	}, [] as string[]);
 };
 
+// Short, stable name for a model in share links: the last path segment of its id
+// ("vendor/glm-5" -> "glm-5"), so a link survives a provider prefix change.
+export const getModelAlias = (id: string | null | undefined): string =>
+	(id ?? '').split('/').filter(Boolean).pop() ?? '';
+
 export const getMessageContentParts = (content: string, splitOn: string = 'punctuation') => {
 	// Strip details before splitting code fences, which can separate their tags and leak reasoning into TTS (#22197).
 	content = content.replace(/<details[^>]*>[\s\S]*?<\/details>/gi, '');
