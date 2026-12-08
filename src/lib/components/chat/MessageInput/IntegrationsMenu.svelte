@@ -43,6 +43,7 @@
 	import ChevronLeft from '$lib/components/icons/ChevronLeft.svelte';
 	import Check from '$lib/components/icons/Check.svelte';
 	import LinkSlash from '$lib/components/icons/LinkSlash.svelte';
+	import Link from '$lib/components/icons/Link.svelte';
 	import Cog6 from '$lib/components/icons/Cog6.svelte';
 	import { getChatContext } from '$lib/components/chat/context';
 	import { isMachine } from '$lib/utils/machines';
@@ -832,9 +833,19 @@
 									</div>
 								{/if}
 
-								<div class=" shrink-0" inert>
-									<Switch state={selectedToolIds.includes(toolId)} />
-								</div>
+								{#if !(tools?.[toolId]?.authenticated ?? true)}
+									<!-- Opt-in OAuth: show a Connect badge instead of a dead switch -->
+									<div
+										class="relative z-20 shrink-0 flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[0.6875rem] font-medium text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-400/10 border border-amber-200/40 dark:border-amber-500/20"
+									>
+										<Link className="size-3" strokeWidth="1.75" />
+										<span>{$i18n.t('Connect')}</span>
+									</div>
+								{:else}
+									<div class=" shrink-0" inert>
+										<Switch state={selectedToolIds.includes(toolId)} />
+									</div>
+								{/if}
 							</div>
 						{/each}
 					{/each}

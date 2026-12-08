@@ -1263,33 +1263,6 @@
 	const isSystemOAuthTool = (toolId: string) =>
 		($tools ?? []).find((tool) => tool.id === toolId)?.auth_type === 'system_oauth';
 
-	const continueOAuthRedirect = async () => {
-		if (tabbed) {
-			pendingOAuthTools = [];
-			return;
-		}
-		if (pendingOAuthTools.length === 0) {
-			sessionStorage.removeItem('oauthRedirectInProgressToolId');
-			return;
-		}
-
-		if (chatIdProp) {
-			return;
-		}
-
-		const nextTool = pendingOAuthTools.find((tool) => !isSystemOAuthTool(tool.id));
-		if (!nextTool) {
-			sessionStorage.removeItem('oauthRedirectInProgressToolId');
-			return;
-		}
-		if (sessionStorage.getItem('oauthRedirectInProgressToolId') === nextTool.id) {
-			sessionStorage.removeItem('oauthRedirectInProgressToolId');
-			return;
-		}
-
-		await oauthRedirectHandler(nextTool);
-	};
-
 	const resetInput = async () => {
 		// Let the $: update finish first, or webSearchActive misses the default-feature writes
 		await tick();
@@ -1610,7 +1583,9 @@
 				});
 				return false;
 			});
-			await continueOAuthRedirect();
+			// OAuth tools stay as opt-in "Connect" badges; never auto-redirect on chat load.
+			// The flag only guarded the old redirect chain, so drop it once we are back.
+			sessionStorage.removeItem('oauthRedirectInProgressToolId');
 		} finally {
 			settingDefaults = null;
 			resolveDefaults();
