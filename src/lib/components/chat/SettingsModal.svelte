@@ -151,6 +151,7 @@
 		'admin:connections': $i18n.t('AI'),
 		'admin:models': $i18n.t('AI'),
 		'admin:subagents': $i18n.t('AI'),
+		'admin:model-rotator': $i18n.t('AI'),
 		'admin:web': $i18n.t('Capabilities'),
 		'admin:documents': $i18n.t('Capabilities'),
 		'admin:images': $i18n.t('Capabilities'),
@@ -435,6 +436,12 @@
 			titleKey: 'settings.admin.subagents.title',
 			title: $i18n.t('settings.admin.subagents.title'),
 			searchPrefixes: ['settings.admin.subagents.']
+		},
+		{
+			id: 'admin:model-rotator',
+			titleKey: 'settings.admin.model-rotator.title',
+			title: $i18n.t('settings.admin.model-rotator.title'),
+			searchPrefixes: ['settings.admin.model-rotator.']
 		},
 		{
 			id: 'admin:integrations',
@@ -1211,6 +1218,10 @@
 			{:else if selectedTab === 'admin:subagents'}
 				{#await import('$lib/components/admin/Settings/Subagents.svelte') then { default: AdminSubagents }}
 					<AdminSubagents bind:dirty />
+				{/await}
+			{:else if selectedTab === 'admin:model-rotator'}
+				{#await import('$lib/components/admin/Settings/ModelRotator.svelte') then { default: AdminModelRotator }}
+					<AdminModelRotator />
 				{/await}
 			{:else if selectedTab === 'admin:users'}
 				{#await import('$lib/components/admin/Users/UserList.svelte') then { default: AdminUsers }}

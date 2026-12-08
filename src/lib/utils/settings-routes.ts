@@ -24,6 +24,7 @@ const SETTINGS_SLUGS: Record<string, string> = {
 	'admin:connections': 'admin/connections',
 	'admin:models': 'admin/models',
 	'admin:subagents': 'admin/sub-agents',
+	'admin:model-rotator': 'admin/model-rotator',
 	'admin:integrations': 'admin/integrations',
 	'admin:web': 'admin/web-search',
 	'admin:documents': 'admin/documents',

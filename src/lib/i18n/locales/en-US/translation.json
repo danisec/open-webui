@@ -4108,6 +4108,7 @@
 	"settings.admin.interface.voiceModePrompt.label": "Voice Mode Prompt",
 	"settings.admin.interface.webSearchQueryGeneration.description": "Rewrite user requests into web-search queries.",
 	"settings.admin.interface.webSearchQueryGeneration.label": "Web Search Query Generation",
+	"settings.admin.model-rotator.title": "Model Rotator",
 	"settings.admin.models.builtinTools.automations.description": "Create and manage scheduled automations",
 	"settings.admin.models.builtinTools.automations.label": "Automations",
 	"settings.admin.models.builtinTools.calendar.description": "List calendars, search, create, update, and delete calendar events",

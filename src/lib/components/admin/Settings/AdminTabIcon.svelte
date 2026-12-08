@@ -1,5 +1,6 @@
 <script lang="ts">
 	import AppWindow from '$lib/components/icons/AppWindow.svelte';
+	import ArrowPath from '$lib/components/icons/ArrowPath.svelte';
 	import Cpu from '$lib/components/icons/Cpu.svelte';
 	import Database from '$lib/components/icons/Database.svelte';
 	import Globe from '$lib/components/icons/Globe.svelte';
@@ -48,6 +49,8 @@
 	<Spark {className} {strokeWidth} />
 {:else if id === 'subagents'}
 	<Group {className} {strokeWidth} />
+{:else if id === 'model-rotator'}
+	<ArrowPath {className} {strokeWidth} />
 {:else if id === 'analytics'}
 	<StatsUpSquare {className} {strokeWidth} />
 {:else if id === 'integrations'}
