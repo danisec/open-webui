@@ -244,8 +244,40 @@
 		camera = false;
 	};
 
-	const MIN_DECIBELS = -55;
-	const VISUALIZER_BUFFER_LENGTH = 300;
+	// ── Voice activity detection ──────────────────────────────────────────
+	// Detection used to be `domainData.some((value) => value > 0)` with the analyser
+	// floor at -55 dB. Room tone, fans and laptop hum sit above that floor, so a noisy
+	// room refreshed the "last sound" timestamp forever and the turn never ended,
+	// while a quiet room never triggered. Detection now compares the RMS level in
+	// dBFS against a real threshold, and a turn needs both a minimum length (a click
+	// is not a sentence) and a maximum (a noisy room cannot record forever).
+	const DEFAULT_VAD = {
+		thresholdDb: -45, // dBFS; speech must be louder than this
+		minSpeechMs: 300, // sustained voice before a turn counts as speech
+		silenceMs: 1200, // quiet after which the turn is submitted
+		maxUtteranceMs: 30000 // hard cap on a single turn
+	};
+
+	// Read per frame so tuning takes effect without restarting the call.
+	const vadConfig = () => ({
+		thresholdDb: $settings?.voiceThresholdDb ?? DEFAULT_VAD.thresholdDb,
+		minSpeechMs: $settings?.voiceMinSpeechMs ?? DEFAULT_VAD.minSpeechMs,
+		silenceMs: $settings?.voiceSilenceMs ?? DEFAULT_VAD.silenceMs,
+		maxUtteranceMs: $settings?.voiceMaxUtteranceMs ?? DEFAULT_VAD.maxUtteranceMs
+	});
+
+	// One microphone analyser and one frame loop per call, not per turn.
+	let vadSource: MediaStreamAudioSourceNode | null = null;
+	let vadAnalyser: AnalyserNode | null = null;
+	let timeDomainData: Uint8Array<ArrayBuffer> | null = null;
+	let vadFrame = 0;
+	let vadRunning = false;
+
+	// Turn state, reset by stopRecordingCallback.
+	let speechSince = 0;
+	let lastVoiceTime = 0;
+	let turnStart = 0;
+	let turnEnding = false;
 
 	const transcribeHandler = async (audioBlob) => {
 		// Create a blob from the audio chunks
@@ -279,16 +311,23 @@
 	const stopRecordingCallback = async (_continue = true) => {
 		// $voiceCall stays true when the chat page unmounts
 		if ($voiceCall && !destroyed) {
-			console.log('%c%s', 'color: red; font-size: 20px;', '🚨 stopRecordingCallback 🚨');
-
 			// deep copy the audioChunks array
 			const _audioChunks = audioChunks.slice(0);
 
 			audioChunks = [];
 			mediaRecorder = false;
 
+			// Reset the turn state before the next recorder exists. Leaving it behind
+			// made the detector end the following turn immediately, because its
+			// timestamps still pointed at the previous utterance.
+			hasStartedSpeaking = false;
+			speechSince = 0;
+			lastVoiceTime = 0;
+			turnStart = 0;
+			turnEnding = false;
+
 			if (_continue) {
-				startRecording();
+				createRecorder();
 			}
 
 			if (confirmed) {
@@ -315,6 +354,11 @@
 		} else {
 			audioChunks = [];
 			mediaRecorder = false;
+			hasStartedSpeaking = false;
+			confirmed = false;
+			turnEnding = false;
+
+			stopVadLoop();
 
 			if (audioStream) {
 				const tracks = audioStream.getTracks();
@@ -325,59 +369,73 @@
 	};
 
 	const startRecording = async () => {
-		if ($voiceCall && !destroyed) {
-			if (!audioStream) {
-				audioStream = await navigator.mediaDevices.getUserMedia({
-					audio: {
-						echoCancellation: true,
-						noiseSuppression: true,
-						autoGainControl: true
-					}
-				});
-			}
+		if (!$voiceCall || destroyed) return;
 
-			if (audioStream) {
-				// hardware track muting disabled to prevent backend translation errors with malformed WebM files
-			}
-
-			mediaRecorder = new MediaRecorder(audioStream);
-
-			mediaRecorder.onstart = () => {
-				console.log('Recording started');
-				audioChunks = [];
-			};
-
-			mediaRecorder.ondataavailable = (event) => {
-				if (hasStartedSpeaking) {
-					audioChunks.push(event.data);
+		if (!audioStream) {
+			audioStream = await navigator.mediaDevices.getUserMedia({
+				audio: {
+					echoCancellation: true,
+					noiseSuppression: true,
+					autoGainControl: true
 				}
-			};
-
-			mediaRecorder.onstop = (e) => {
-				console.log('Recording stopped', audioStream, e);
-				stopRecordingCallback();
-			};
-
-			analyseAudio(audioStream);
+			});
 		}
+
+		if (!audioStream) return;
+
+		// One AudioContext and one frame loop for the whole call. The old loop never
+		// exited: `mediaRecorder` is reassigned in the same synchronous block, so a
+		// pending frame never saw it falsy and every turn added another loop calling
+		// start()/stop() on the current recorder.
+		if (!audioContext) {
+			audioContext = new AudioContext();
+			vadSource = audioContext.createMediaStreamSource(audioStream);
+			vadAnalyser = audioContext.createAnalyser();
+			vadAnalyser.fftSize = 2048;
+			vadSource.connect(vadAnalyser);
+			timeDomainData = new Uint8Array(vadAnalyser.fftSize);
+		}
+
+		startVadLoop();
+		createRecorder();
 	};
 
-	// Chrome on Android caps open audio outputs at 10.
-	const closeAudioContext = () => {
-		void audioContext?.close();
-		audioContext = undefined;
+	const createRecorder = () => {
+		if (!audioStream || destroyed) return;
+		if (mediaRecorder && mediaRecorder.state !== 'inactive') return;
+
+		mediaRecorder = new MediaRecorder(audioStream);
+
+		mediaRecorder.onstart = () => {
+			audioChunks = [];
+		};
+
+		mediaRecorder.ondataavailable = (event) => {
+			if (hasStartedSpeaking) {
+				audioChunks.push(event.data);
+			}
+		};
+
+		mediaRecorder.onstop = () => {
+			stopRecordingCallback();
+		};
 	};
 
 	const stopAudioStream = async () => {
+		stopVadLoop();
+
 		try {
 			if (mediaRecorder) {
+				// Detach first: the handler would otherwise create a fresh recorder
+				// while the call is being torn down.
+				mediaRecorder.onstop = null;
 				mediaRecorder.stop();
 			}
 		} catch (error) {
 			console.log('Error stopping audio stream:', error);
 		}
 
-		closeAudioContext();
+		mediaRecorder = false;
 
 		if (!audioStream) return;
 
@@ -398,87 +456,127 @@
 		return Math.sqrt(sumSquares / data.length);
 	};
 
-	const analyseAudio = (stream) => {
-		closeAudioContext();
-		audioContext = new AudioContext();
-		const audioStreamSource = audioContext.createMediaStreamSource(stream);
+	const startVadLoop = () => {
+		if (vadRunning) return;
+		vadRunning = true;
 
-		const analyser = audioContext.createAnalyser();
-		analyser.minDecibels = MIN_DECIBELS;
-		audioStreamSource.connect(analyser);
+		const frame = () => {
+			if (!vadRunning || destroyed || !$voiceCall || !vadAnalyser || !timeDomainData) {
+				vadRunning = false;
+				return;
+			}
 
-		const bufferLength = analyser.frequencyBinCount;
+			const gated = muted || (assistantSpeaking && !($settings?.voiceInterruption ?? false));
 
-		const domainData = new Uint8Array(bufferLength);
-		const timeDomainData = new Uint8Array(analyser.fftSize);
+			if (gated) {
+				// The mic is intentionally closed. Drop any turn in progress and clear
+				// the timestamps, otherwise the silence timer from the previous
+				// utterance expires while the assistant talks and a silent blob is
+				// submitted as a user turn.
+				rmsLevel = 0;
+				speechSince = 0;
+				lastVoiceTime = 0;
 
-		let lastSoundTime = Date.now();
-		hasStartedSpeaking = false;
-
-		console.log('🔊 Sound detection started', lastSoundTime, hasStartedSpeaking);
-
-		const detectSound = () => {
-			const processFrame = () => {
-				if (!mediaRecorder || !$voiceCall) {
-					return;
+				if (mediaRecorder && mediaRecorder.state === 'recording') {
+					// Discard the turn (or the onset still being measured); the stop
+					// handler resets the turn state and arms a fresh recorder.
+					hasStartedSpeaking = false;
+					confirmed = false;
+					turnEnding = true;
+					mediaRecorder.stop();
 				}
 
-				if (muted || (assistantSpeaking && !($settings?.voiceInterruption ?? false))) {
-					// Suppress mic input when muted or when assistant is speaking without interruption enabled
-					analyser.maxDecibels = 0;
-					analyser.minDecibels = -1;
-				} else {
-					analyser.minDecibels = MIN_DECIBELS;
-					analyser.maxDecibels = -30;
-				}
+				vadFrame = requestAnimationFrame(frame);
+				return;
+			}
 
-				analyser.getByteTimeDomainData(timeDomainData);
-				analyser.getByteFrequencyData(domainData);
+			if (turnEnding) {
+				vadFrame = requestAnimationFrame(frame);
+				return;
+			}
 
-				// Calculate RMS level from time domain data
-				rmsLevel = calculateRMS(timeDomainData);
+			vadAnalyser.getByteTimeDomainData(timeDomainData);
 
-				if (muted || (assistantSpeaking && !($settings?.voiceInterruption ?? false))) {
-					rmsLevel = 0;
-				}
+			const rms = calculateRMS(timeDomainData);
+			const db = rms > 0 ? 20 * Math.log10(rms) : -100;
+			const config = vadConfig();
+			const now = performance.now();
 
-				// Check if initial speech/noise has started
-				const hasSound = domainData.some((value) => value > 0);
-				if (hasSound) {
-					// Big red text
-					console.log('%c%s', 'color: red; font-size: 20px;', '🔊 Sound detected');
-					if (mediaRecorder && mediaRecorder.state !== 'recording') {
+			rmsLevel = rms;
+
+			if (db > config.thresholdDb) {
+				lastVoiceTime = now;
+
+				if (!speechSince) {
+					speechSince = now;
+
+					// Capture from the first loud frame so the onset is not clipped; the
+					// minimum-length check still decides whether the turn counts.
+					if (mediaRecorder && mediaRecorder.state === 'inactive') {
 						mediaRecorder.start();
 					}
-
-					if (!hasStartedSpeaking) {
-						hasStartedSpeaking = true;
-						stopAllAudio();
-					}
-
-					lastSoundTime = Date.now();
 				}
 
-				// Start silence detection only after initial speech/noise has been detected
-				if (hasStartedSpeaking) {
-					if (Date.now() - lastSoundTime > 2000) {
-						confirmed = true;
+				if (!hasStartedSpeaking && now - speechSince >= config.minSpeechMs) {
+					hasStartedSpeaking = true;
+					turnStart = now;
+					// The user is talking over the assistant: stop playback.
+					stopAllAudio();
+				}
+			} else if (!hasStartedSpeaking && speechSince && now - lastVoiceTime > 250) {
+				// A click or a door, not a sentence. Stop and discard.
+				speechSince = 0;
 
-						if (mediaRecorder) {
-							console.log('%c%s', 'color: red; font-size: 20px;', '🔇 Silence detected');
-							mediaRecorder.stop();
-							return;
-						}
+				if (mediaRecorder && mediaRecorder.state === 'recording') {
+					mediaRecorder.stop();
+				}
+			}
+
+			if (hasStartedSpeaking) {
+				const silentFor = now - lastVoiceTime;
+				const turnFor = now - turnStart;
+
+				if (silentFor >= config.silenceMs || turnFor >= config.maxUtteranceMs) {
+					confirmed = true;
+					turnEnding = true;
+
+					if (mediaRecorder && mediaRecorder.state === 'recording') {
+						mediaRecorder.stop();
 					}
 				}
+			}
 
-				window.requestAnimationFrame(processFrame);
-			};
-
-			window.requestAnimationFrame(processFrame);
+			vadFrame = requestAnimationFrame(frame);
 		};
 
-		detectSound();
+		vadFrame = requestAnimationFrame(frame);
+	};
+
+	// Chrome on Android caps open audio outputs at 10, so the context is closed
+	// whenever the loop stops instead of being left for garbage collection.
+	const stopVadLoop = () => {
+		vadRunning = false;
+
+		if (vadFrame) {
+			cancelAnimationFrame(vadFrame);
+			vadFrame = 0;
+		}
+
+		if (vadSource) {
+			try {
+				vadSource.disconnect();
+			} catch (error) {
+				console.log('Error disconnecting audio source:', error);
+			}
+			vadSource = null;
+		}
+
+		void audioContext?.close().catch((error) => console.log('Error closing AudioContext:', error));
+		audioContext = undefined;
+
+		vadAnalyser = null;
+		timeDomainData = null;
+		rmsLevel = 0;
 	};
 
 	let finishedMessages = {};
