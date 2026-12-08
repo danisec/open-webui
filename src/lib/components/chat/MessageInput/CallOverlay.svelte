@@ -17,6 +17,16 @@
 	import { WEBUI_API_BASE_URL } from '$lib/constants';
 	import type { RealtimeCall } from '$lib/utils/realtime';
 	import VoiceAvatar from './CallOverlay/VoiceAvatar.svelte';
+	import VoiceAvatarLive2D from './CallOverlay/VoiceAvatarLive2D.svelte';
+	import {
+		checkTextureBudget,
+		filesFromZip,
+		maxTextureSize,
+		type Live2DModelSource
+	} from '$lib/utils/live2d-model-files';
+	import { moodFromEmoji, resolveExpressionName } from '$lib/utils/live2d-expressions';
+	import { clearStoredAvatar, loadStoredAvatar, storeAvatar } from '$lib/utils/avatar-storage';
+	import { PlaybackLevelMeter } from '$lib/utils/audio-level';
 	import type { AvatarAnimationCommand } from '$lib/utils/voice-avatar';
 	import { getChatContext } from '$lib/components/chat/context';
 
@@ -47,8 +57,8 @@
 	let chatStreaming = false;
 	let rmsLevel = 0;
 	let hasStartedSpeaking = false;
-	let mediaRecorder;
-	let audioStream = null;
+	let mediaRecorder: MediaRecorder | false | undefined;
+	let audioStream: MediaStream | null = null;
 	let audioContext: AudioContext | undefined;
 	let audioChunks = [];
 	let destroyed = false;
@@ -58,12 +68,38 @@
 	let avatarSpeaking = false;
 	let outputLevel = 0;
 	let callAudioElement: HTMLAudioElement;
-	let playbackContext: AudioContext | undefined;
-	let playbackSource: MediaElementAudioSourceNode | undefined;
-	let playbackAnalyser: AnalyserNode | undefined;
+	// One playback meter (one AudioContext + analyser) per call, shared by both avatars.
+	let playbackMeter: PlaybackLevelMeter | undefined;
 	let playbackFrame = 0;
+
+	// ── Local Live2D avatar ───────────────────────────────────────────────
+	// Chosen by the user, unpacked in the browser and kept in IndexedDB. It is never
+	// uploaded, so the server stores nothing and the model's redistribution terms
+	// are never engaged. It is a separate path from the per-model VRM avatar: when
+	// the user has loaded a Live2D model it replaces the VRM avatar (only one is
+	// rendered), and removing it brings the VRM avatar back.
+	let live2dModel: Live2DModelSource | null = null;
+	let live2dName = '';
+	let live2dError = '';
+	let live2dBusy = false;
+	let live2dFailed = false;
+	let live2dComponent: VoiceAvatarLive2D | undefined;
+	/** Expression names the loaded rig declares; empty when it declares none. */
+	let live2dExpressions: string[] = [];
+	/**
+	 * Whether `on:ready` fired for the current model. The component handle exists as
+	 * soon as it mounts, long before the rig is unpacked, so without this an empty
+	 * expression list during load is indistinguishable from a rig that has none.
+	 */
+	let live2dReady = false;
+	/** Last expression applied, so an unchanged mood is not re-applied every chunk. */
+	let live2dExpression: string | null = null;
+	/** Latest mood that arrived before the rig was ready; replayed on `ready`. */
+	let pendingMoodEmoji: string | null = null;
+
 	$: avatar = ($models ?? []).find((m) => m.id === modelId)?.info?.meta?.voice_avatar;
-	$: showAvatar = !!avatar?.file_id && failedAvatar !== avatar.file_id;
+	$: showLive2D = !!live2dModel && !live2dFailed && !bridge;
+	$: showAvatar = !!avatar?.file_id && failedAvatar !== avatar.file_id && !showLive2D;
 	$: if (camera) {
 		avatarView?.cancelAnimation();
 		readyAvatar = '';
@@ -97,31 +133,19 @@
 	const analysePlayback = async (audio: HTMLAudioElement) => {
 		resetAvatarPlayback();
 		avatarSpeaking = true;
-		if (!showAvatar) return;
+		if (!showAvatar && !showLive2D) return;
 		try {
-			if (!playbackContext) {
-				playbackContext = new AudioContext();
-				playbackAnalyser = playbackContext.createAnalyser();
-				playbackAnalyser.fftSize = 256;
-			}
-			await playbackContext.resume();
-			if (destroyed || audio.paused || audio.ended || playbackContext.state !== 'running') return;
-			if (!playbackSource) {
-				playbackSource = playbackContext.createMediaElementSource(audio);
-				playbackSource.connect(playbackAnalyser!);
-				playbackAnalyser!.connect(playbackContext.destination);
-			}
+			playbackMeter ??= new PlaybackLevelMeter(audio);
+			if (!(await playbackMeter.start())) return;
+			if (destroyed || audio.paused || audio.ended) return;
 			cancelAnimationFrame(playbackFrame);
-			const samples = new Float32Array(playbackAnalyser!.fftSize);
+			const meter = playbackMeter;
 			const sample = () => {
 				if (destroyed || audio.paused || audio.ended) {
 					resetAvatarPlayback();
 					return;
 				}
-				playbackAnalyser!.getFloatTimeDomainData(samples);
-				outputLevel = Math.sqrt(
-					samples.reduce((sum, value) => sum + value * value, 0) / samples.length
-				);
+				outputLevel = meter.level();
 				playbackFrame = requestAnimationFrame(sample);
 			};
 			sample();
@@ -129,6 +153,98 @@
 			console.error('Could not analyse avatar playback:', error);
 			outputLevel = 0;
 		}
+	};
+
+	/**
+	 * Push the mood carried by a reply chunk's emoji onto the Live2D face.
+	 *
+	 * The emoji task already asks the model to read the emotion of each chunk, so
+	 * this reuses that signal instead of adding another call. A mood that arrives
+	 * before the rig is ready is held and replayed; a rig that declares no
+	 * expressions, or an emoji with no known mood, leaves the face as it is.
+	 */
+	const applyMoodExpression = (emojiForChunk: string | null) => {
+		if (!showLive2D) return;
+		if (!live2dComponent || !live2dReady) {
+			pendingMoodEmoji = emojiForChunk;
+			return;
+		}
+		pendingMoodEmoji = null;
+		if (!live2dExpressions.length) return;
+
+		const mood = moodFromEmoji(emojiForChunk);
+		const name = mood ? resolveExpressionName(mood, live2dExpressions) : null;
+
+		// `null` clears back to the default face, so a happy reply does not leave a
+		// smile latched on for the next one.
+		if (name === live2dExpression) return;
+		live2dExpression = name;
+		console.debug(
+			`[live2d] mood: emoji=${JSON.stringify(emojiForChunk)} mood=${mood} name=${JSON.stringify(name)}`
+		);
+		live2dComponent.setExpression(name);
+	};
+
+	const adoptLive2D = async (file: File, remember: boolean) => {
+		live2dBusy = true;
+		live2dError = '';
+		try {
+			const unpacked = await filesFromZip(file, file.name);
+			try {
+				checkTextureBudget(unpacked.textureEdge, maxTextureSize());
+			} catch (error) {
+				// The archive is fine but this device cannot hold its textures.
+				unpacked.dispose();
+				throw error;
+			}
+
+			if (destroyed) {
+				unpacked.dispose();
+				return;
+			}
+
+			const previous = live2dModel;
+			live2dModel = unpacked;
+			live2dName = file.name;
+			live2dFailed = false;
+			// A different rig declares different expressions; `on:ready` repopulates.
+			live2dExpressions = [];
+			live2dReady = false;
+			live2dExpression = null;
+			// Object URLs belong to the source, so the replaced one is released here.
+			previous?.dispose();
+
+			if (remember && !(await storeAvatar(file))) {
+				// Storage is a convenience; the model still works for this call.
+				console.info('Avatar could not be stored locally; it will need picking again.');
+			}
+		} catch (error) {
+			// Keep whatever was already loaded; only report the new failure.
+			live2dError = error instanceof Error ? error.message : $i18n.t('Could not read this model.');
+		} finally {
+			live2dBusy = false;
+		}
+	};
+
+	const pickLive2D = async (event: Event) => {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		// Allow picking the same file again after a failure.
+		input.value = '';
+		if (file) await adoptLive2D(file, true);
+	};
+
+	const forgetLive2D = async () => {
+		live2dModel?.dispose();
+		live2dModel = null;
+		live2dName = '';
+		live2dFailed = false;
+		live2dExpressions = [];
+		live2dReady = false;
+		live2dExpression = null;
+		pendingMoodEmoji = null;
+		live2dError = '';
+		await clearStoredAvatar();
 	};
 
 	let videoInputDevices = [];
@@ -579,7 +695,7 @@
 		rmsLevel = 0;
 	};
 
-	let finishedMessages = {};
+	let finishedMessages: Record<string, boolean> = {};
 	let failedMessages: Record<string, boolean> = {};
 	let currentMessageId = '';
 	let currentUtterance: SpeechSynthesisUtterance | null = null;
@@ -716,8 +832,9 @@
 
 		if (!audioCache.has(content) && !failedMessages[id]) {
 			try {
-				// Set the emoji for the content if needed
-				if ($settings?.showEmojiInCall ?? false) {
+				// The emoji is drawn when `showEmojiInCall` is on, and it is also the
+				// Live2D avatar's reading of the reply's mood, so either needs it.
+				if (($settings?.showEmojiInCall ?? false) || showLive2D) {
 					const emoji = await generateEmoji(localStorage.token, modelId, content, chatId).catch(
 						(error) => {
 							console.error(error);
@@ -726,6 +843,9 @@
 					);
 					if (emoji) {
 						emojiCache.set(content, emoji);
+						// The audio can be ready before the emoji: apply it on arrival too,
+						// or a chunk whose emoji lands late never gets an expression.
+						applyMoodExpression(emoji);
 					}
 				}
 
@@ -775,7 +895,7 @@
 		return audioCache.get(content);
 	};
 
-	let messages = {};
+	let messages: Record<string, string[]> = {};
 
 	const monitorAndPlayAudio = async (id, signal) => {
 		while (!signal.aborted) {
@@ -792,6 +912,10 @@
 					} else {
 						emoji = null;
 					}
+
+					// The face follows the sentence being heard, whether or not the glyph is
+					// drawn. Playback never waits for the emoji task.
+					applyMoodExpression(emojiCache.get(content) ?? null);
 
 					if ($settings.audio?.tts?.engine === 'browser-kokoro' || !!$config?.audio?.tts?.engine) {
 						try {
@@ -938,6 +1062,14 @@
 		}
 		model = ($models ?? []).find((m) => m.id === modelId);
 
+		// Restore a previously picked Live2D model. Local only: no request is made, and
+		// a failure (private browsing, cleared storage) is silent because the user can
+		// simply pick the file again.
+		void (async () => {
+			const stored = await loadStoredAvatar();
+			if (stored && !destroyed) await adoptLive2D(stored, false);
+		})();
+
 		if ($settings.audio?.tts?.engine === 'browser-kokoro' && !$TTSWorker) {
 			try {
 				await TTSWorker.set(
@@ -989,9 +1121,10 @@
 		}
 		destroyed = true;
 		resetAvatarPlayback();
-		playbackSource?.disconnect();
-		playbackAnalyser?.disconnect();
-		void playbackContext?.close();
+		playbackMeter?.dispose();
+		playbackMeter = undefined;
+		live2dModel?.dispose();
+		live2dModel = null;
 		await stopAllAudio();
 		await stopRecordingCallback(false);
 		await stopCamera();
@@ -1097,7 +1230,7 @@
 			{#if !camera}
 				<button
 					type="button"
-					class={showAvatar
+					class={showAvatar || showLive2D
 						? 'relative w-full h-full min-h-64 flex items-center justify-center'
 						: ''}
 					aria-label={assistantSpeaking ? $i18n.t('Stop speaking') : $i18n.t('Voice call')}
@@ -1107,6 +1240,39 @@
 						}
 					}}
 				>
+					{#if showLive2D && live2dModel}
+						{#key live2dModel}
+							<div class="absolute inset-0">
+								<VoiceAvatarLive2D
+									bind:this={live2dComponent}
+									source={live2dModel}
+									speaking={avatarSpeaking}
+									listening={hasStartedSpeaking && !muted && !avatarSpeaking}
+									level={outputLevel}
+									active={!destroyed && $voiceCall}
+									on:ready={(event) => {
+										const declared = event.detail?.expressions;
+										live2dExpressions = Array.isArray(declared) ? declared : [];
+										live2dExpression = null;
+										live2dReady = true;
+										// Replay a mood that arrived while the rig was loading.
+										if (pendingMoodEmoji !== null) {
+											const replay = pendingMoodEmoji;
+											pendingMoodEmoji = null;
+											applyMoodExpression(replay);
+										}
+									}}
+									on:error={(event) => {
+										// Fall back to the model's own avatar (or the default view).
+										live2dFailed = true;
+										live2dError =
+											event.detail?.message ??
+											$i18n.t('Avatar could not be rendered on this device.');
+									}}
+								/>
+							</div>
+						{/key}
+					{/if}
 					{#if showAvatar && avatar}
 						{@const selectedAvatar = avatar}
 						{#key selectedAvatar.file_id}
@@ -1136,7 +1302,7 @@
 							<Spinner className="size-6 text-base-400 dark:text-base-500" />
 							<span class="sr-only">{$i18n.t('Loading avatar...')}</span>
 						</div>
-					{:else if !showAvatar}
+					{:else if !showAvatar && !showLive2D}
 						{#if emoji}
 							<div
 								class="  transition-all rounded-full"
@@ -1239,6 +1405,11 @@
 		</div>
 
 		<div class="flex flex-col items-center gap-4 pb-4 w-full">
+			{#if live2dError}
+				<div class="z-10 max-w-xs text-center text-xs break-words text-red-500" role="alert">
+					{live2dError}
+				</div>
+			{/if}
 			<div class="z-10 line-clamp-1 text-sm font-normal" role="status" aria-live="polite">
 				<button
 					type="button"
@@ -1329,6 +1500,72 @@
 							</svg>
 						</button>
 					</Tooltip>
+				{/if}
+
+				{#if !bridge}
+					<Tooltip content={live2dModel ? $i18n.t('Change avatar') : $i18n.t('Load avatar')}>
+						<label
+							class="p-3 rounded-full bg-base-50 dark:bg-base-900 cursor-pointer {live2dError
+								? 'text-red-500'
+								: ''}"
+							aria-label={live2dModel ? $i18n.t('Change avatar') : $i18n.t('Load avatar')}
+							title={live2dError || live2dName || undefined}
+						>
+							<input
+								type="file"
+								accept=".zip,application/zip"
+								class="sr-only"
+								disabled={live2dBusy}
+								on:change={pickLive2D}
+							/>
+							{#if live2dBusy}
+								<Spinner className="size-5" />
+							{:else}
+								<svg
+									xmlns="http://www.w3.org/2000/svg"
+									fill="none"
+									viewBox="0 0 24 24"
+									stroke-width="1.5"
+									stroke="currentColor"
+									class="size-5"
+									aria-hidden="true"
+								>
+									<path
+										stroke-linecap="round"
+										stroke-linejoin="round"
+										d="M15.182 15.182a4.5 4.5 0 0 1-6.364 0M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM9.75 9.75c0 .414-.168.75-.375.75S9 10.164 9 9.75s.168-.75.375-.75.375.336.375.75Zm-.375 0h.008v.015h-.008V9.75Zm5.625 0c0 .414-.168.75-.375.75s-.375-.336-.375-.75.168-.75.375-.75.375.336.375.75Zm-.375 0h.008v.015h-.008V9.75Z"
+									/>
+								</svg>
+							{/if}
+						</label>
+					</Tooltip>
+
+					{#if live2dModel}
+						<Tooltip content={$i18n.t('Remove avatar')}>
+							<button
+								aria-label={$i18n.t('Remove avatar')}
+								class="p-3 rounded-full bg-base-50 dark:bg-base-900"
+								type="button"
+								on:click={forgetLive2D}
+							>
+								<svg
+									xmlns="http://www.w3.org/2000/svg"
+									fill="none"
+									viewBox="0 0 24 24"
+									stroke-width="1.5"
+									stroke="currentColor"
+									class="size-5"
+									aria-hidden="true"
+								>
+									<path
+										stroke-linecap="round"
+										stroke-linejoin="round"
+										d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.94-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.15.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0"
+									/>
+								</svg>
+							</button>
+						</Tooltip>
+					{/if}
 				{/if}
 
 				<Tooltip content={muted ? $i18n.t('Unmute') + ' (M)' : $i18n.t('Mute') + ' (M)'}>
