@@ -28,7 +28,8 @@
 		toggleModelById,
 		updateModelById,
 		updateModelAccessGrants,
-		importModels
+		importModels,
+		testModelConnection
 	} from '$lib/apis/models';
 	import { copyToClipboard } from '$lib/utils';
 	import { updateUserSettings } from '$lib/apis/users';
@@ -703,6 +704,35 @@
 		saveAs(blob, `${model.id}-${Date.now()}.json`);
 	};
 
+	const testModelHandler = async (model: ModelListItem) => {
+		const target = await getFullModel(model);
+		const id = target?.id ?? model?.id;
+		const toastId = `model-test-${id}`;
+		toast.loading(`${$i18n.t('Testing connection')}: ${id}...`, { id: toastId });
+		try {
+			const res = await testModelConnection(localStorage.token, id);
+			if (res?.ok) {
+				const where = res?.endpoint_label ? ` · ${res.endpoint_label}` : '';
+				toast.success(`${id} — ${$i18n.t('Connected')} (${res.latency_ms}ms)${where}`, {
+					id: toastId
+				});
+			} else {
+				// The backend returns a classified fault with the endpoint and model actually used,
+				// so the toast names the cause and the next step instead of a bare "HTTP 403".
+				const lines: string[] = [`${id} — ${res?.summary ?? $i18n.t('Connection failed')}`];
+				if (res?.http_status) lines.push(`HTTP ${res.http_status}`);
+				if (res?.endpoint_label) lines.push(`${$i18n.t('Endpoint')}: ${res.endpoint_label}`);
+				if (res?.hint) lines.push(res.hint);
+				if (res?.ambiguous) lines.push($i18n.t('Model is registered on more than one connection'));
+				// Longer duration: endpoint, status and next step cannot be read in a few seconds.
+				toast.error(lines.join('\n'), { id: toastId, duration: 20000 });
+			}
+		} catch (error) {
+			const detail = (error as { detail?: string })?.detail ?? error;
+			toast.error(`${id} — ${String(detail)}`, { id: toastId });
+		}
+	};
+
 	const pinModelHandler = async (modelId) => {
 		settings.set({
 			...$settings,
@@ -1308,6 +1338,9 @@
 										}}
 										cloneHandler={() => {
 											cloneHandler(model);
+										}}
+										testHandler={() => {
+											testModelHandler(model);
 										}}
 										onClose={() => {}}
 									>

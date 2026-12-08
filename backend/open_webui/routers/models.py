@@ -5,6 +5,8 @@ import base64
 import io
 import logging
 import posixpath
+import re
+import time
 from copy import deepcopy
 from pathlib import Path
 from typing import Optional
@@ -19,7 +21,7 @@ from fastapi import (
     Response,
     status,
 )
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from open_webui.config import BYPASS_ADMIN_ACCESS_CONTROL
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import (
@@ -1381,6 +1383,217 @@ async def delete_model_by_id(
             data={'name': model.name},
         )
     return result
+
+
+############################
+# TestModelConnection
+############################
+
+
+async def _connection_probe_context(request: Request, user):
+    """Probe connections the way chat does: same proxy, auth_type, headers and User-Agent."""
+    # Imported here: routers.openai imports from this package, so a module-level
+    # import would be circular.
+    from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL
+    from open_webui.routers.openai import connection_proxy
+    from open_webui.utils.headers import get_headers_and_cookies
+    from open_webui.utils.proxy_config import request_proxy_kwargs
+    from open_webui.utils.session_pool import get_session
+
+    async def probe_context(idx: int, url: str, key: str, api_config: dict):
+        proxy = connection_proxy(api_config)
+        headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
+        return await get_session(proxy), {
+            'headers': headers,
+            'cookies': cookies,
+            'ssl': AIOHTTP_CLIENT_SESSION_SSL,
+            **request_proxy_kwargs(proxy),
+        }
+
+    return probe_context
+
+
+@router.post('/model/test')
+async def test_model_connection(
+    request: Request,
+    form_data: ModelIdForm,
+    user=Depends(get_admin_user),
+):
+    """Check that a model is reachable, and say precisely why when it is not.
+
+    A bare `HTTP {status}` made three unrelated faults look identical:
+
+        Cloudflare challenge  -> "HTTP 403"
+        key rejected          -> "HTTP 401"
+        model absent upstream -> "HTTP 404"
+
+    The classified fault is returned together with the endpoint and model that
+    were actually used, so the answer can be acted on.
+    """
+    from open_webui.utils.model_diagnostics import classify, classify_text, endpoint_label, explain_unlisted
+    from open_webui.utils.model_resolution import resolve_model
+
+    model_id = form_data.id
+    started = time.time()
+
+    # 1. Which connection serves this model? More than one is a conflict worth
+    #    reporting, because the merge in get_all_models() silently keeps the
+    #    first and the user cannot see that a second, working copy exists.
+    resolution = None
+    try:
+        from open_webui.routers.openai import get_openai_runtime_config
+
+        _, base_urls, keys, api_configs = await get_openai_runtime_config()
+        resolution = await resolve_model(
+            model_id,
+            base_urls=base_urls,
+            api_configs=api_configs,
+            keys=keys,
+            probe_context=await _connection_probe_context(request, user),
+        )
+    except Exception as exc:
+        log.warning(f'model resolution failed for {model_id}: {exc}')
+
+    if resolution is not None and not resolution.found:
+        return {
+            'ok': False,
+            'code': 'model_unlisted',
+            'summary': 'Tidak ada koneksi yang menyediakan model ini',
+            'hint': (
+                'Model tidak terdaftar di model_ids koneksi mana pun dan tidak '
+                'diiklankan oleh endpoint mana pun. Tambahkan ke daftar model '
+                'koneksi yang benar, atau periksa ejaan namanya.'
+            ),
+            'requested_model': model_id,
+            'latency_ms': int((time.time() - started) * 1000),
+            'resolution': resolution.to_dict() if resolution else None,
+        }
+
+    # 2. Make sure the model pool knows this model: a stale or cold pool reports
+    #    "Model not found" for a model that exists and works.
+    try:
+        if model_id not in (getattr(request.app.state, 'MODELS', None) or {}):
+            await get_all_models(request, refresh=True, user=user)
+    except Exception as exc:
+        log.debug(f'model pool refresh failed for {model_id}: {exc}')
+
+    # 3. Send one minimal completion through the normal path, so the probe
+    #    exercises the same routing (proxy, key rotation, User-Agent) as chat.
+    #    16 tokens, not fewer: Responses-API connections turn this into
+    #    max_output_tokens, which OpenAI rejects below 16.
+    from open_webui.utils.chat import generate_chat_completion
+
+    payload = {
+        'model': model_id,
+        'messages': [{'role': 'user', 'content': 'ping'}],
+        'stream': False,
+        'max_tokens': 16,
+    }
+
+    endpoint = resolution.best.url if resolution and resolution.best else ''
+    diagnosis = None
+    try:
+        res = await generate_chat_completion(request, payload, user)
+        latency = int((time.time() - started) * 1000)
+
+        if isinstance(res, StreamingResponse):
+            diagnosis = {'ok': True, 'code': 'ok', 'summary': 'Terhubung (streaming)', 'latency_ms': latency}
+        elif getattr(res, 'status_code', 200) >= 400:
+            # The proxy returned an error response instead of raising. Its body
+            # is what distinguishes a bot wall from a permission problem.
+            body = ''
+            try:
+                raw = getattr(res, 'body', b'')
+                body = raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else str(raw)
+            except Exception:
+                body = ''
+            diagnosis = classify(
+                status=res.status_code,
+                content_type=getattr(res, 'media_type', '') or '',
+                body=body,
+                endpoint=endpoint,
+                requested_model=model_id,
+                latency_ms=latency,
+            ).to_dict()
+        else:
+            content = ''
+            try:
+                content = (res['choices'][0]['message'].get('content') or '').strip()
+            except Exception:
+                pass
+            diagnosis = {
+                'ok': True,
+                'code': 'ok',
+                'summary': 'Terhubung',
+                'response': content[:200],
+                'latency_ms': latency,
+                'endpoint': endpoint,
+                'requested_model': model_id,
+            }
+    except Exception as exc:
+        # The call could not complete. When the message carries a status, use
+        # it; otherwise classify on the text, because "Model not found" must not
+        # be reported as unreachable.
+        message = str(exc)
+        status_code = None
+        match = re.search(r'\b(\d{3})\b', message)
+        if match:
+            status_code = int(match.group(1))
+
+        if status_code is not None:
+            diagnosis = classify(
+                status=status_code,
+                content_type='',
+                body=message,
+                endpoint=endpoint,
+                requested_model=model_id,
+                latency_ms=int((time.time() - started) * 1000),
+            ).to_dict()
+        else:
+            diagnosis = classify_text(message, endpoint=endpoint, requested_model=model_id).to_dict()
+            diagnosis['latency_ms'] = int((time.time() - started) * 1000)
+
+        diagnosis.setdefault('extra', {})['exception'] = type(exc).__name__
+
+        # If the pool still does not know the model after a refresh, the usual
+        # cause is a disabled workspace row shadowing a healthy declaration, so
+        # check the row before blaming the endpoint.
+        if diagnosis.get('code') == 'model_not_found' and model_id not in (
+            getattr(request.app.state, 'MODELS', None) or {}
+        ):
+            workspace_exists = False
+            workspace_active = None
+            try:
+                row = await Models.get_model_by_id(model_id)
+                if row is not None:
+                    workspace_exists = True
+                    workspace_active = bool(row.is_active)
+            except Exception as db_exc:
+                log.debug(f'workspace lookup failed for {model_id}: {db_exc}')
+
+            declared_on = [endpoint_label(c.url) for c in (resolution.candidates if resolution else [])]
+            summary, hint = explain_unlisted(
+                model_id,
+                declared_on=declared_on,
+                workspace_exists=workspace_exists,
+                workspace_active=workspace_active,
+            )
+            diagnosis.update({'code': 'model_unlisted', 'summary': summary, 'hint': hint})
+            if workspace_exists:
+                diagnosis.setdefault('extra', {})['workspace_active'] = workspace_active
+
+    if diagnosis and resolution is not None:
+        diagnosis['resolution'] = resolution.to_dict()
+        if diagnosis.get('endpoint'):
+            diagnosis['endpoint_label'] = endpoint_label(diagnosis['endpoint'])
+        if resolution.ambiguous:
+            others = [c for c in resolution.candidates if resolution.best and c.idx != resolution.best.idx]
+            diagnosis['ambiguous'] = True
+            diagnosis['other_candidates'] = [{'idx': c.idx, 'url': c.url, 'via': c.via} for c in others]
+            note = 'Model ini juga didaftarkan pada koneksi lain: ' + ', '.join(endpoint_label(c.url) for c in others)
+            diagnosis['hint'] = f'{diagnosis.get("hint", "")} {note}'.strip()
+
+    return diagnosis
 
 
 @router.delete('/delete/all', response_model=bool)

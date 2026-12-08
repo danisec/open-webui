@@ -401,6 +401,39 @@ export const updateModelAccessGrants = async (
 	return res;
 };
 
+export type ModelTestResult = {
+	ok: boolean;
+	code?: string;
+	summary?: string;
+	hint?: string;
+	http_status?: number | null;
+	endpoint?: string;
+	endpoint_label?: string;
+	requested_model?: string;
+	upstream_model?: string;
+	content_type?: string;
+	body_excerpt?: string;
+	latency_ms?: number;
+	response?: string;
+	ambiguous?: boolean;
+	other_candidates?: Array<{ idx: number; url: string; via: string }>;
+	extra?: Record<string, unknown>;
+};
+
+export const testModelConnection = async (token: string, id: string): Promise<ModelTestResult> => {
+	const res = await fetch(`${WEBUI_API_BASE_URL}/models/model/test`, {
+		method: 'POST',
+		headers: {
+			Accept: 'application/json',
+			'Content-Type': 'application/json',
+			authorization: `Bearer ${token}`
+		},
+		body: JSON.stringify({ id })
+	});
+	if (!res.ok) throw await res.json();
+	return res.json();
+};
+
 export const deleteModelById = async (token: string, id: string) => {
 	let error = null;
 
