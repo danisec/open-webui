@@ -61,7 +61,8 @@ export default defineConfig({
 	},
 	build: {
 		target: 'es2022',
-		sourcemap: true
+		// Production builds skip sourcemaps: smaller image, lower build memory.
+		sourcemap: false
 	},
 	optimizeDeps: {
 		esbuildOptions: { target: 'es2022' }
