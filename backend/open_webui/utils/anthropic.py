@@ -9,6 +9,7 @@ from open_webui.env import (
 from open_webui.models.users import UserModel
 from open_webui.utils.headers import include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.proxy_config import request_proxy_kwargs
 from open_webui.utils.session_pool import get_session
 
 log = logging.getLogger(__name__)
@@ -38,17 +39,19 @@ def is_anthropic_url(url: str) -> bool:
     return 'api.anthropic.com' in url
 
 
-async def get_anthropic_models(url: str, key: str, user: UserModel = None) -> dict:
+async def get_anthropic_models(url: str, key: str, user: UserModel = None, proxy: str = '') -> dict:
     """
     Fetch models from Anthropic's /v1/models endpoint with pagination.
     Normalizes the response to OpenAI format.
+
+    ``proxy`` is the connection's resolved per-connection proxy ('' = direct).
     """
     timeout = aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT_MODEL_LIST)
     all_models = []
     after_id = None
 
     try:
-        session = await get_session()
+        session = await get_session(proxy)
         headers = {
             'x-api-key': key,
             'anthropic-version': ANTHROPIC_VERSION,
@@ -68,6 +71,7 @@ async def get_anthropic_models(url: str, key: str, user: UserModel = None) -> di
                 params=params,
                 ssl=AIOHTTP_CLIENT_SESSION_SSL,
                 timeout=timeout,
+                **request_proxy_kwargs(proxy),
             ) as response:
                 if response.status != 200:
                     error_detail = f'HTTP Error: {response.status}'

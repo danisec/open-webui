@@ -56,6 +56,23 @@
 	let modelIds = [];
 	let availableModelIds: string[] = [];
 
+	// Multiple API keys for one connection. Stored as `config.api_keys` (a list)
+	// alongside the single legacy key, which stays in the `key` field so existing
+	// deployments keep working and the first key remains visible in the row.
+	let apiKeys: string[] = [];
+	let apiKeyStrategy = 'round_robin';
+	let stickyTtl = 300;
+	let showApiKeys = false;
+
+	// Optional per-connection proxies. Stored as `config.proxies` (a list) with
+	// rotation, because an upstream may rate-limit or ban by source address and
+	// the only real remedy is to change the source address. `config.proxy` (the
+	// single legacy field) is written when exactly one entry is present.
+	let proxyList: string[] = [];
+	let proxyStrategy = 'round_robin';
+	let proxyStickyTtl = 300;
+	let showProxies = false;
+
 	let loading = false;
 	let showDeleteConfirmDialog = false;
 	let showAdvanced = false;
@@ -92,6 +109,45 @@
 		'bg-transparent outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
 	const selectClass =
 		'bg-transparent pe-5 outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
+
+	const uniqueApiKeys = () => [...new Set(apiKeys.map((k) => k.trim()).filter(Boolean))];
+
+	// Key-rotation and proxy fields of `config`. Omitted when there is nothing to
+	// rotate, so a single-key, direct connection stores exactly what it did before.
+	const rotationConfig = () => {
+		const keys = uniqueApiKeys();
+		const proxies = [...new Set(proxyList.map((p) => (p ?? '').trim()).filter(Boolean))];
+		return {
+			...(keys.length > 1
+				? {
+						api_keys: keys,
+						api_key_strategy: apiKeyStrategy,
+						...(apiKeyStrategy === 'sticky' ? { sticky_ttl: Number(stickyTtl) || 300 } : {})
+					}
+				: {}),
+			...(proxies.length === 1 ? { proxy: proxies[0] } : {}),
+			...(proxies.length > 1
+				? {
+						proxies,
+						proxy_strategy: proxyStrategy,
+						...(proxyStrategy === 'sticky'
+							? { proxy_sticky_ttl: Number(proxyStickyTtl) || 300 }
+							: {})
+					}
+				: {})
+		};
+	};
+
+	const resetRotationState = () => {
+		apiKeys = [];
+		apiKeyStrategy = 'round_robin';
+		stickyTtl = 300;
+		showApiKeys = false;
+		proxyList = [];
+		proxyStrategy = 'round_robin';
+		proxyStickyTtl = 300;
+		showProxies = false;
+	};
 
 	const parsePassthroughParams = (value: string) =>
 		value
@@ -166,7 +222,8 @@
 				...(azure ? { azure: true } : {}),
 				api_version: apiVersion,
 				passthrough_params: parsePassthroughParams(passthroughParams),
-				...(_headers ? { headers: _headers } : {})
+				...(_headers ? { headers: _headers } : {}),
+				...(!ollama ? rotationConfig() : {})
 			}
 		}).catch((error) => {
 			toast.error(`${error}`);
@@ -279,6 +336,17 @@
 		// remove trailing slash from url
 		url = url.replace(/\/$/, '');
 
+		// A multi-key list is authoritative when present. The single `key` field
+		// mirrors its first entry so the collapsed row, the legacy
+		// `OPENAI_API_KEYS` array and every caller that still reads one key keep
+		// working unchanged.
+		// Only a real list (2+ keys) overrides the single key field, so editing the
+		// key above still works when the list just holds the seeded legacy key.
+		const keys = uniqueApiKeys();
+		if (keys.length > 1) {
+			key = keys[0];
+		}
+
 		const connection = {
 			url,
 			key,
@@ -296,7 +364,8 @@
 				...(!ollama && azure ? { azure: true } : {}),
 				...(azure ? { api_version: apiVersion } : {}),
 				...(apiType ? { api_type: apiType } : {}),
-				...(profileImageUrl ? { profile_image_url: profileImageUrl } : {})
+				...(profileImageUrl ? { profile_image_url: profileImageUrl } : {}),
+				...(!ollama ? rotationConfig() : {})
 			}
 		};
 
@@ -321,6 +390,7 @@
 		apiVersion = '';
 		apiType = '';
 		profileImageUrl = '';
+		resetRotationState();
 	};
 
 	const init = () => {
@@ -328,6 +398,9 @@
 		if (!connection && !ollama) apiType = responses ? 'responses' : '';
 		profileImageUrl = connection?.config?.profile_image_url ?? '';
 		forwardCookies = connection?.config?.forward_cookies ?? false;
+		// The modal is reused for different connections: reset first so one
+		// connection's keys/proxies are never saved onto another.
+		resetRotationState();
 		if (connection) {
 			url = connection.url;
 			key = connection.key;
@@ -344,6 +417,27 @@
 				? connection.config.passthrough_params.join(', ')
 				: (connection.config?.passthrough_params ?? '');
 			modelIds = [...new Set(connection.config?.model_ids ?? [])];
+
+			const storedKeys = connection.config?.api_keys;
+			if (Array.isArray(storedKeys) && storedKeys.length > 0) {
+				apiKeys = [...storedKeys];
+			} else if (connection.key) {
+				// Seed the list with the legacy key so the admin can extend it.
+				apiKeys = [connection.key];
+			}
+			apiKeyStrategy = connection.config?.api_key_strategy ?? 'round_robin';
+			stickyTtl = connection.config?.sticky_ttl ?? 300;
+			showApiKeys = Array.isArray(storedKeys) && storedKeys.length > 1;
+
+			const storedProxies = connection.config?.proxies;
+			if (Array.isArray(storedProxies) && storedProxies.length > 0) {
+				proxyList = [...storedProxies];
+				showProxies = true;
+			} else if (connection.config?.proxy) {
+				proxyList = [connection.config.proxy];
+			}
+			proxyStrategy = connection.config?.proxy_strategy ?? 'round_robin';
+			proxyStickyTtl = connection.config?.proxy_sticky_ttl ?? 300;
 
 			if (ollama) {
 				connectionType = connection.config?.connection_type ?? 'local';
@@ -607,6 +701,238 @@
 								</div>
 							</div>
 						</div>
+
+						{#if auth_type === 'bearer' && !ollama}
+							<!-- Multiple keys on one connection, rotated per request. -->
+							<div class="mt-2">
+								<button
+									type="button"
+									class="flex items-center gap-1 text-xs text-base-500 dark:text-base-400 hover:text-base-700 dark:hover:text-base-200 transition"
+									on:click={() => (showApiKeys = !showApiKeys)}
+									aria-expanded={showApiKeys}
+								>
+									<svg
+										xmlns="http://www.w3.org/2000/svg"
+										viewBox="0 0 20 20"
+										fill="currentColor"
+										class="w-3 h-3 transition-transform {showApiKeys ? 'rotate-90' : ''}"
+									>
+										<path
+											fill-rule="evenodd"
+											d="M7.21 14.77a.75.75 0 01.02-1.06L11.168 10 7.23 6.29a.75.75 0 111.04-1.08l4.5 4.25a.75.75 0 010 1.08l-4.5 4.25a.75.75 0 01-1.06-.02z"
+											clip-rule="evenodd"
+										/>
+									</svg>
+									{$i18n.t('Multiple API Keys')}
+									{#if apiKeys.filter((k) => k.trim()).length > 1}
+										<span
+											class="ms-1 rounded-full bg-base-100 px-1.5 text-[10px] text-base-600 dark:bg-base-800 dark:text-base-300"
+										>
+											{apiKeys.filter((k) => k.trim()).length}
+										</span>
+									{/if}
+								</button>
+
+								{#if showApiKeys}
+									<div class="mt-1.5">
+										<p class="mb-1 text-xs text-base-500">
+											{$i18n.t(
+												'Rotate between these keys. Leave empty to use the single key above.'
+											)}
+										</p>
+
+										{#each apiKeys.map((_, i) => i) as apiKeyIdx}
+											<div class="flex items-center gap-1">
+												<SensitiveInput
+													bind:value={apiKeys[apiKeyIdx]}
+													placeholder={$i18n.t('API Key')}
+													required={false}
+												/>
+												<button
+													type="button"
+													aria-label={$i18n.t('Remove key')}
+													class="shrink-0 p-1 text-base-400 hover:text-base-700 dark:hover:text-base-200"
+													on:click={() => {
+														apiKeys = apiKeys.filter((_, i) => i !== apiKeyIdx);
+													}}
+												>
+													<Minus strokeWidth="2" className="size-3.5" />
+												</button>
+											</div>
+										{/each}
+
+										<button
+											type="button"
+											class="mt-1 flex items-center gap-1 text-xs text-base-500 hover:text-base-700 dark:text-base-400 dark:hover:text-base-200"
+											on:click={() => (apiKeys = [...apiKeys, ''])}
+										>
+											<Plus className="size-3.5" strokeWidth="2" />
+											{$i18n.t('Add key')}
+										</button>
+
+										{#if apiKeys.filter((k) => k.trim()).length > 1}
+											<div class="mt-2 flex flex-row justify-between items-center w-full">
+												<label for="api-key-strategy" class="text-xs text-base-500">
+													{$i18n.t('Rotation')}
+												</label>
+												<select
+													id="api-key-strategy"
+													bind:value={apiKeyStrategy}
+													class="text-xs text-base-700 dark:text-base-300 bg-transparent pe-5 outline-hidden"
+												>
+													<option value="round_robin">{$i18n.t('Round Robin')}</option>
+													<option value="sticky">{$i18n.t('Sticky')}</option>
+												</select>
+											</div>
+
+											{#if apiKeyStrategy === 'sticky'}
+												<div class="mt-2 flex flex-col w-full">
+													<label for="sticky-ttl-input" class="mb-0.5 text-xs text-base-500">
+														{$i18n.t('Sticky window (seconds)')}
+													</label>
+													<input
+														id="sticky-ttl-input"
+														class={`w-full text-sm ${inputClass}`}
+														type="number"
+														min="0"
+														bind:value={stickyTtl}
+														placeholder="300"
+														autocomplete="off"
+													/>
+												</div>
+												<p class="mt-1 text-xs text-base-500">
+													{$i18n.t(
+														'One key is reused for this long before rotating. Good for upstream prompt caching.'
+													)}
+												</p>
+											{/if}
+										{/if}
+									</div>
+								{/if}
+							</div>
+						{/if}
+
+						{#if !ollama}
+							<!-- Per-connection proxies: only this connection's outbound requests
+							     use them. A list rotates between source addresses. -->
+							<div class="mt-3">
+								<div class="flex items-center justify-between">
+									<label for="connection-proxy" class="mb-0.5 block text-xs text-base-500">
+										{$i18n.t('Proxy (optional)')}
+									</label>
+									{#if proxyList.filter((p) => p?.trim()).length > 1}
+										<span
+											class="rounded-full bg-base-100 px-1.5 text-[10px] text-base-600 dark:bg-base-800 dark:text-base-300"
+										>
+											{proxyList.filter((p) => p?.trim()).length}
+										</span>
+									{/if}
+								</div>
+
+								{#if !showProxies}
+									<input
+										id="connection-proxy"
+										class={`w-full text-sm ${inputClass}`}
+										type="text"
+										bind:value={proxyList[0]}
+										placeholder="socks5://user:pass@host:1080"
+										autocomplete="off"
+										spellcheck="false"
+									/>
+								{:else}
+									<div class="space-y-1">
+										{#each proxyList.map((_, i) => i) as proxyIdx}
+											<div class="flex items-center gap-1">
+												<input
+													class={`w-full text-sm ${inputClass}`}
+													type="text"
+													bind:value={proxyList[proxyIdx]}
+													placeholder="socks5://user:pass@host:1080"
+													autocomplete="off"
+													spellcheck="false"
+													aria-label={$i18n.t('Proxy')}
+												/>
+												<button
+													type="button"
+													aria-label={$i18n.t('Remove proxy')}
+													class="shrink-0 p-1 text-base-400 hover:text-base-700 dark:hover:text-base-200"
+													on:click={() => {
+														proxyList = proxyList.filter((_, i) => i !== proxyIdx);
+													}}
+												>
+													<Minus strokeWidth="2" className="size-3.5" />
+												</button>
+											</div>
+										{/each}
+									</div>
+								{/if}
+
+								<div class="mt-1 flex items-center gap-3">
+									<button
+										type="button"
+										class="flex items-center gap-1 text-xs text-base-500 hover:text-base-700 dark:text-base-400 dark:hover:text-base-200"
+										on:click={() => {
+											showProxies = true;
+											proxyList = proxyList.length === 0 ? [''] : [...proxyList, ''];
+										}}
+									>
+										<Plus className="size-3.5" strokeWidth="2" />
+										{$i18n.t('Add proxy')}
+									</button>
+									{#if showProxies}
+										<button
+											type="button"
+											class="text-xs text-base-500 hover:text-base-700 dark:text-base-400 dark:hover:text-base-200"
+											on:click={() => {
+												showProxies = false;
+												proxyList = proxyList.slice(0, 1);
+											}}
+										>
+											{$i18n.t('Use a single proxy')}
+										</button>
+									{/if}
+								</div>
+
+								{#if proxyList.filter((p) => p?.trim()).length > 1}
+									<div class="mt-2 flex flex-row justify-between items-center w-full">
+										<label for="proxy-strategy" class="text-xs text-base-500">
+											{$i18n.t('Proxy rotation')}
+										</label>
+										<select
+											id="proxy-strategy"
+											bind:value={proxyStrategy}
+											class="text-xs text-base-700 dark:text-base-300 bg-transparent pe-5 outline-hidden"
+										>
+											<option value="round_robin">{$i18n.t('Round Robin')}</option>
+											<option value="sticky">{$i18n.t('Sticky')}</option>
+										</select>
+									</div>
+
+									{#if proxyStrategy === 'sticky'}
+										<div class="mt-2 flex flex-col w-full">
+											<label for="proxy-sticky-ttl" class="mb-0.5 text-xs text-base-500">
+												{$i18n.t('Sticky window (seconds)')}
+											</label>
+											<input
+												id="proxy-sticky-ttl"
+												class={`w-full text-sm ${inputClass}`}
+												type="number"
+												min="0"
+												bind:value={proxyStickyTtl}
+												placeholder="300"
+												autocomplete="off"
+											/>
+										</div>
+									{/if}
+								{/if}
+
+								<p class="mt-1 text-xs text-base-500 dark:text-base-400">
+									{$i18n.t(
+										'Route only this connection through a proxy. Supports socks5://, socks4://, http:// and https://. Add more than one to rotate between source addresses.'
+									)}
+								</p>
+							</div>
+						{/if}
 
 						{#if !ollama}
 							<div class="flex flex-row justify-between items-center w-full mt-1">

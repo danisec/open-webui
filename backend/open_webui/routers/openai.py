@@ -5,7 +5,7 @@ import hashlib
 import logging
 import re
 import time
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import quote, urlparse
 
 import aiofiles
@@ -42,6 +42,13 @@ from open_webui.models.users import UserModel
 from open_webui.socket.utils import RedisDict
 from open_webui.utils.access_control import check_model_access, has_connection_access, has_permission
 from open_webui.utils.anthropic import ANTHROPIC_VERSION, get_anthropic_models, is_anthropic_url
+from open_webui.utils.api_key_rotation import (
+    describe as describe_api_keys,
+    resolve_keys,
+    select_key,
+    strategy_of,
+    sticky_ttl_of,
+)
 from open_webui.utils.audit import set_audit_model
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies, include_user_info_headers
@@ -59,6 +66,13 @@ from open_webui.utils.payload import (
     apply_system_prompt_to_body,
 )
 from open_webui.utils.response import convert_responses_usage_to_chat_completions, get_responses_finish_reason
+from open_webui.utils.proxy_config import (
+    ProxyConfigError,
+    describe_proxy,
+    normalize_proxy,
+    request_proxy_kwargs,
+    resolve_proxies,
+)
 from open_webui.utils.session_pool import (
     cleanup_response,
     get_client_timeout,
@@ -98,8 +112,9 @@ async def send_get_request(
     user: UserModel = None,
     config=None,
 ):
+    proxy = connection_proxy(config)
     try:
-        session = await get_session()
+        session = await get_session(proxy)
         if request and config:
             headers, cookies = await get_headers_and_cookies(request, url, key, config, user=user)
         else:
@@ -117,6 +132,7 @@ async def send_get_request(
             cookies=cookies,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
             timeout=_MODEL_LIST_TIMEOUT,
+            **request_proxy_kwargs(proxy),
         ) as response:
             return await response.json(loads=JSONCodec.loads)
     except Exception as e:
@@ -133,7 +149,7 @@ async def get_models_request(
     config=None,
 ):
     if is_anthropic_url(url):
-        return await get_anthropic_models(url, key, user=user)
+        return await get_anthropic_models(url, key, user=user, proxy=connection_proxy(config))
     return await send_get_request(request, f'{url}/models', key, user=user, config=config)
 
 
@@ -259,9 +275,39 @@ async def normalize_openai_api_keys(api_base_urls: list[str], api_keys: list[str
 async def get_openai_connection(idx: int) -> tuple[str, str, dict]:
     _, api_base_urls, api_keys, api_configs = await get_openai_runtime_config()
     url = api_base_urls[idx]
-    key = api_keys[idx]
     api_config = api_configs.get(str(idx), api_configs.get(url, {}))
+
+    # One connection may hold several API keys (`api_config['api_keys']`). One is
+    # chosen here, per request, so every caller -- chat, responses, embeddings,
+    # speech, model management, the catch-all proxy -- rotates automatically.
+    # The legacy `api_keys[idx]` stays the source when no list is configured, so
+    # existing deployments behave exactly as before.
+    keys = resolve_keys(api_config, api_keys[idx] if idx < len(api_keys) else '')
+    if len(keys) > 1:
+        key = select_key(
+            connection_key=f'{idx}:{url}',
+            keys=keys,
+            strategy=strategy_of(api_config),
+            sticky_ttl=sticky_ttl_of(api_config),
+        )
+        log.debug('api key rotation: connection %s using 1 of %d keys (%s)', idx, len(keys), strategy_of(api_config))
+    else:
+        key = keys[0] if keys else ''
+
     return url, key, api_config
+
+
+def connection_proxy(api_config: dict | None, connection_key: Any = '') -> str:
+    """Proxy for one request on this connection, or '' when it uses none.
+
+    Handles both a single `proxy` string and a rotating `proxies` list.
+    `connection_key` namespaces the rotation cursor. Call it ONCE per request and
+    reuse the value for both `get_session(proxy)` and `request_proxy_kwargs(proxy)`:
+    with rotation, a second call would advance the cursor and pair a session
+    built for proxy A with a request proxy of B. An invalid stored value degrades
+    to "no proxy" instead of raising on every request (/verify reports it).
+    """
+    return resolve_proxies(api_config, connection_key)
 
 
 @cached(ttl=MODELS_CACHE_TTL, key_builder=lambda _func, user: f'openai_tether_models_{user.id}')
@@ -378,8 +424,9 @@ async def send_model_management_request(
 
     response = None
     streaming = False
+    proxy = connection_proxy(api_config)
     try:
-        session = await get_session()
+        session = await get_session(proxy)
         response = await session.request(
             method,
             f'{root_url}{path}',
@@ -389,6 +436,7 @@ async def send_model_management_request(
             cookies=cookies,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
             timeout=get_client_timeout(stream=stream),
+            **request_proxy_kwargs(proxy),
         )
 
         if not response.ok:
@@ -456,17 +504,20 @@ async def get_anthropic_request_target(request: Request, form_data: dict, user: 
             headers.pop('Authorization', None)
             headers.setdefault('x-api-key', key)
 
-    return requested_model, payload, url, key, headers, cookies
+    return requested_model, payload, url, key, headers, cookies, api_config
 
 
 async def count_anthropic_tokens(request: Request, form_data: dict, user: UserModel) -> int:
     """Forward an Anthropic token-count request through an OpenAI-compatible connection."""
-    requested_model, payload, url, key, headers, cookies = await get_anthropic_request_target(request, form_data, user)
+    requested_model, payload, url, key, headers, cookies, api_config = await get_anthropic_request_target(
+        request, form_data, user
+    )
     request_url = f'{url.rstrip("/")}/messages/count_tokens'
     response = None
 
+    proxy = connection_proxy(api_config)
     try:
-        session = await get_session()
+        session = await get_session(proxy)
         response = await session.request(
             method='POST',
             url=request_url,
@@ -475,6 +526,7 @@ async def count_anthropic_tokens(request: Request, form_data: dict, user: UserMo
             cookies=cookies,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
             timeout=get_client_timeout(),
+            **request_proxy_kwargs(proxy),
         )
 
         try:
@@ -544,6 +596,19 @@ async def update_config(request: Request, form_data: OpenAIConfigForm, user=Depe
 
     await clear_models_cache(request)
 
+    # Log the key setup per connection: an admin who configured five keys and sees
+    # none here has a form/serialisation problem, not an upstream one.
+    for idx, api_config in api_configs.items():
+        info = describe_api_keys(api_config, api_keys[int(idx)] if int(idx) < len(api_keys) else '')
+        if info['key_count'] > 1:
+            log.info(
+                'openai connection %s: %d API keys, strategy=%s, sticky_ttl=%ss',
+                idx,
+                info['key_count'],
+                info['strategy'],
+                info['sticky_ttl'],
+            )
+
     await publish_event(
         request,
         EVENTS.MODEL_PROVIDER_CONFIG_UPDATED,
@@ -595,14 +660,16 @@ async def speech(request: Request, user=Depends(get_verified_user)):
         headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
 
         r = None
+        proxy = connection_proxy(api_config)
         try:
-            session = await get_session()
+            session = await get_session(proxy)
             r = await session.post(
                 url=f'{url}/audio/speech',
                 data=body,
                 headers=headers,
                 cookies=cookies,
                 ssl=AIOHTTP_CLIENT_SESSION_SSL,
+                **request_proxy_kwargs(proxy),
             )
 
             r.raise_for_status()
@@ -862,17 +929,19 @@ async def get_models(request: Request, url_idx: int | None = None, user=Depends(
                     'object': 'list',
                 }
             elif is_anthropic_url(url):
-                models = await get_anthropic_models(url, key, user=user)
+                models = await get_anthropic_models(url, key, user=user, proxy=connection_proxy(api_config))
                 if models is None:
                     raise Exception('Failed to connect to Anthropic API')
             else:
-                session = await get_session()
+                proxy = connection_proxy(api_config)
+                session = await get_session(proxy)
                 async with session.get(
                     f'{url}/models',
                     headers=headers,
                     cookies=cookies,
                     ssl=AIOHTTP_CLIENT_SESSION_SSL,
                     timeout=_MODEL_LIST_TIMEOUT,
+                    **request_proxy_kwargs(proxy),
                 ) as r:
                     if r.status != 200:
                         error_detail = f'HTTP Error: {r.status}'
@@ -1045,8 +1114,81 @@ async def verify_connection(
 
     api_config = form_data.config or {}
 
+    # A connection may carry several keys. Verify all of them, not just the first:
+    # an admin who pastes five keys needs to know which ones are dead, otherwise a
+    # bad key silently takes a share of traffic.
+    candidate_keys = resolve_keys(api_config, key)
+    proxy_report = describe_proxy(api_config)
+
+    if len(candidate_keys) <= 1:
+        result = await _verify_single_connection(request, url, key, api_config, user)
+        # Surface the proxy state on every path: an admin debugging a failed
+        # verify needs to know whether the request even left through a proxy.
+        if isinstance(result, dict):
+            return {**result, '_proxy_report': proxy_report}
+        return result
+
+    results = []
+    first_ok = None
+    for candidate in candidate_keys:
+        masked = f'{candidate[:6]}...{candidate[-4:]}' if len(candidate) > 12 else '***'
+        try:
+            result = await _verify_single_connection(request, url, candidate, api_config, user)
+        except HTTPException as error:
+            results.append({'key': masked, 'ok': False, 'detail': str(error.detail)[:200]})
+            continue
+
+        # A rejected key comes back as a RETURNED non-200 JSONResponse /
+        # PlainTextResponse, not an exception, so check the status as well.
+        status_code = getattr(result, 'status_code', None)
+        if status_code is not None and status_code != 200:
+            body = getattr(result, 'body', b'')
+            try:
+                detail = body.decode()[:200] if isinstance(body, bytes) else str(body)[:200]
+            except Exception:
+                detail = 'rejected'
+            results.append({'key': masked, 'ok': False, 'detail': f'HTTP {status_code}: {detail}'})
+            continue
+
+        results.append({'key': masked, 'ok': True, 'detail': None})
+        if first_ok is None:
+            first_ok = result
+
+    ok_count = sum(1 for item in results if item['ok'])
+    log.info('verify: %d/%d keys usable for %s', ok_count, len(results), url)
+
+    # Return the first successful payload (so the model-id list still populates)
+    # plus the per-key report, which the UI shows.
+    if first_ok is None:
+        raise HTTPException(
+            status_code=400,
+            detail={'message': 'No configured API key could authenticate', 'keys': results},
+        )
+
+    if isinstance(first_ok, dict):
+        return {**first_ok, '_key_report': results, '_proxy_report': proxy_report}
+    return first_ok
+
+
+async def _verify_single_connection(request: Request, url: str, key: str, api_config: dict, user):
+    # Resolve the proxy exactly the way a real request does (single `proxy` or a
+    # rotating `proxies` list), but validate every entry first so a bad URL is
+    # reported as a proxy problem before any request is made.
     try:
-        session = await get_session()
+        for candidate in api_config.get('proxies') or []:
+            if isinstance(candidate, str) and candidate.strip():
+                normalize_proxy(candidate)
+        if api_config.get('proxy'):
+            normalize_proxy(api_config.get('proxy'))
+    except ProxyConfigError as error:
+        return JSONResponse(
+            status_code=400,
+            content={'detail': f'Invalid proxy configuration: {error}', 'proxy': describe_proxy(api_config)},
+        )
+
+    proxy = connection_proxy(api_config, connection_key=f'verify:{url}')
+    try:
+        session = await get_session(proxy)
         headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
 
         if api_config.get('azure') or api_config.get('provider') == 'azure':
@@ -1071,6 +1213,7 @@ async def verify_connection(
                 cookies=cookies,
                 ssl=AIOHTTP_CLIENT_SESSION_SSL,
                 timeout=_MODEL_LIST_TIMEOUT,
+                **request_proxy_kwargs(proxy),
             ) as r:
                 try:
                     response_data = await r.json(loads=JSONCodec.loads)
@@ -1085,7 +1228,7 @@ async def verify_connection(
 
                 return response_data
         elif is_anthropic_url(url):
-            result = await get_anthropic_models(url, key)
+            result = await get_anthropic_models(url, key, proxy=proxy)
             if result is None:
                 raise HTTPException(status_code=500, detail=ERROR_MESSAGES.SERVER_CONNECTION_ERROR)
             if 'error' in result:
@@ -1098,6 +1241,7 @@ async def verify_connection(
                 cookies=cookies,
                 ssl=AIOHTTP_CLIENT_SESSION_SSL,
                 timeout=_MODEL_LIST_TIMEOUT,
+                **request_proxy_kwargs(proxy),
             ) as r:
                 try:
                     response_data = await r.json(loads=JSONCodec.loads)
@@ -1661,8 +1805,10 @@ async def generate_chat_completion(
     streaming = False
     response = None
 
+    # A Tether relay carries its own transport: never swap it for a proxy session.
+    proxy = '' if relay is not None else connection_proxy(api_config)
     try:
-        session = session or await get_session()
+        session = session or await get_session(proxy)
 
         r = await session.request(
             method='POST',
@@ -1672,6 +1818,7 @@ async def generate_chat_completion(
             cookies=cookies,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
             timeout=get_client_timeout(stream=is_streaming_request),
+            **request_proxy_kwargs(proxy),
         )
 
         # Check if response is SSE
@@ -1819,8 +1966,9 @@ async def embeddings(request: Request, form_data: dict, user):
         embeddings_url = f'{url}/embeddings'
     requested_model = form_data.get('model')
 
+    proxy = connection_proxy(api_config)
     try:
-        session = await get_session()
+        session = await get_session(proxy)
         r = await session.request(
             method='POST',
             url=embeddings_url,
@@ -1829,6 +1977,7 @@ async def embeddings(request: Request, form_data: dict, user):
             cookies=cookies,
             timeout=get_client_timeout(),
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
+            **request_proxy_kwargs(proxy),
         )
 
         if 'text/event-stream' in r.headers.get('Content-Type', ''):
@@ -1949,7 +2098,8 @@ async def responses(
         else:
             request_url = f'{url}/responses'
 
-        session = await get_session()
+        proxy = connection_proxy(api_config)
+        session = await get_session(proxy)
         r = await session.request(
             method='POST',
             url=request_url,
@@ -1958,6 +2108,7 @@ async def responses(
             cookies=cookies,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
             timeout=get_client_timeout(stream=is_streaming_request),
+            **request_proxy_kwargs(proxy),
         )
 
         # Check if response is SSE
@@ -2073,7 +2224,8 @@ async def proxy(path: str, request: Request, user=Depends(get_verified_user)):
         else:
             request_url = f'{url}/{path}'
 
-        session = await get_session()
+        upstream_proxy = connection_proxy(api_config)
+        session = await get_session(upstream_proxy)
         r = await session.request(
             method=request.method,
             url=request_url,
@@ -2082,6 +2234,7 @@ async def proxy(path: str, request: Request, user=Depends(get_verified_user)):
             cookies=cookies,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
             timeout=get_client_timeout(stream=is_streaming_request),
+            **request_proxy_kwargs(upstream_proxy),
         )
 
         # Check if response is SSE

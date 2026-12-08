@@ -300,6 +300,7 @@ from open_webui.utils.oauth import (
 from open_webui.utils.plugin import install_tool_and_function_dependencies
 from open_webui.utils.recurrence import RecurrenceEvaluationTimeout
 from open_webui.utils.redis import get_redis_client
+from open_webui.utils.proxy_config import request_proxy_kwargs
 from open_webui.utils.session_pool import cleanup_response, get_client_timeout, get_session, stream_wrapper
 from open_webui.utils.tool_approval import (
     ResolveToolCallForm,
@@ -2046,15 +2047,16 @@ async def count_message_tokens(
 
 
 async def passthrough_anthropic_messages(request: Request, form_data: dict, user) -> Response | dict:
-    requested_model, payload, url, key, headers, cookies = await openai.get_anthropic_request_target(
+    requested_model, payload, url, key, headers, cookies, api_config = await openai.get_anthropic_request_target(
         request, form_data, user
     )
     request_url = f'{url.rstrip("/")}/messages'
     response = None
     streaming = False
 
+    proxy = openai.connection_proxy(api_config)
     try:
-        session = await get_session()
+        session = await get_session(proxy)
         response = await session.request(
             method='POST',
             url=request_url,
@@ -2063,6 +2065,7 @@ async def passthrough_anthropic_messages(request: Request, form_data: dict, user
             cookies=cookies,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
             timeout=get_client_timeout(stream=bool(payload.get('stream'))),
+            **request_proxy_kwargs(proxy),
         )
 
         if 'text/event-stream' in response.headers.get('Content-Type', ''):

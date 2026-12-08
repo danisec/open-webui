@@ -36,6 +36,12 @@
   "url": "https://pypi.org/project/aiohttp/"
  },
  {
+  "name": "aiohttp_socks",
+  "version": "0.10.1",
+  "license": "Apache Software License",
+  "url": "https://pypi.org/project/aiohttp-socks/"
+ },
+ {
   "name": "aiosignal",
   "version": "1.4.0",
   "license": "Apache Software License",
@@ -1306,6 +1312,12 @@
   "version": "5.16.2",
   "license": "MIT",
   "url": "https://pypi.org/project/python-socketio/"
+ },
+ {
+  "name": "python-socks",
+  "version": "2.8.2",
+  "license": "Apache Software License",
+  "url": "https://pypi.org/project/python-socks/"
  },
  {
   "name": "pytokens",
