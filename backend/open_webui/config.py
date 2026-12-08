@@ -347,6 +347,21 @@ if _openai_api_configs:
     except (JSONCodec.JSONDecodeError, TypeError):
         log.warning('OPENAI_API_CONFIGS is not valid JSON, ignoring')
 
+# Regexes stripped from the END of model responses (provider advertising footers), as a
+# JSON array; unset uses utils/response_filters.DEFAULT_PATTERNS and [] disables it. Read
+# from the environment only: a persisted copy would freeze the defaults of the first start.
+OPENAI_RESPONSE_FILTERS: list[str] | None = None
+_openai_response_filters = os.getenv('OPENAI_RESPONSE_FILTERS', '')
+if _openai_response_filters.strip():
+    try:
+        parsed = JSONCodec.loads(_openai_response_filters)
+        if isinstance(parsed, list):
+            OPENAI_RESPONSE_FILTERS = [str(pattern) for pattern in parsed if str(pattern).strip()]
+        else:
+            log.warning('OPENAI_RESPONSE_FILTERS must be a JSON array, using the defaults')
+    except (JSONCodec.JSONDecodeError, TypeError):
+        log.warning('OPENAI_RESPONSE_FILTERS is not valid JSON, using the defaults')
+
 # Get the actual OpenAI API key based on the base URL
 OPENAI_API_KEY = ''
 try:

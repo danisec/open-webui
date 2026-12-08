@@ -28,6 +28,7 @@ from open_webui.config import (
     DEFAULT_CODE_INTERPRETER_PROMPT,
     DEFAULT_TOOLS_FUNCTION_CALLING_PROMPT_TEMPLATE,
     DEFAULT_VOICE_MODE_PROMPT_TEMPLATE,
+    OPENAI_RESPONSE_FILTERS,
 )
 from open_webui.constants import TASKS
 from open_webui.env import (
@@ -157,6 +158,13 @@ from open_webui.utils.response import (
     normalize_usage,
     update_usage_snapshot,
 )
+from open_webui.utils.response_filters import (
+    compile_patterns,
+    filter_footer_stream,
+    strip_footers,
+    strip_output_footers,
+    strip_response_footers,
+)
 from open_webui.utils.router_models import resolve_router_model
 from open_webui.utils.sanitize import sanitize_code
 from open_webui.utils.skills import (
@@ -210,6 +218,8 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 
 logging.basicConfig(stream=sys.stdout, level=GLOBAL_LOG_LEVEL)
 log = logging.getLogger(__name__)
+
+RESPONSE_FOOTER_PATTERNS = compile_patterns(OPENAI_RESPONSE_FILTERS)
 
 
 def _is_tool_result_error(value: Any) -> bool:
@@ -4471,6 +4481,14 @@ async def non_streaming_chat_response_handler(response, ctx):
     if response_data is None:
         return response
 
+    # Strip provider footers before any branch reads the content, the API path included.
+    if strip_response_footers(response_data, RESPONSE_FOOTER_PATTERNS) and isinstance(response, JSONResponse):
+        response = JSONResponse(
+            content=response_data,
+            status_code=response.status_code,
+            headers={key: value for key, value in response.headers.items() if key.lower() != 'content-length'},
+        )
+
     log_model_usage(
         request,
         user,
@@ -7002,6 +7020,11 @@ async def streaming_chat_response_handler(response, ctx):
                         item['status'] = 'completed'
 
                 current_output = full_output()
+                # Strip provider footers before the output is saved and sent as the final state,
+                # which replaces what the client rendered from the deltas.
+                strip_output_footers(current_output, RESPONSE_FOOTER_PATTERNS, source='stream end')
+                if content_parts and RESPONSE_FOOTER_PATTERNS:
+                    content_parts[:] = [strip_footers(''.join(content_parts), RESPONSE_FOOTER_PATTERNS)]
                 title = await Chats.get_chat_title_by_id(metadata['chat_id']) if save_to_chat else ''
                 data = {
                     'done': True,
@@ -7211,8 +7234,12 @@ async def streaming_chat_response_handler(response, ctx):
             finally:
                 log_model_usage(request, user, form_data['model'], current_usage)
 
+        # API clients keep every delta they receive, so footers are filtered while streaming.
         return StreamingResponse(
-            convert_responses_stream_to_chat_completions(stream_wrapper(response.body_iterator, events)),
+            filter_footer_stream(
+                convert_responses_stream_to_chat_completions(stream_wrapper(response.body_iterator, events)),
+                RESPONSE_FOOTER_PATTERNS,
+            ),
             headers=dict(response.headers),
             background=response.background,
         )
