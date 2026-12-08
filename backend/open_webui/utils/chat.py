@@ -26,6 +26,7 @@ from open_webui.socket.main import (
 )
 from open_webui.utils.audit import log_model_usage
 from open_webui.utils.chat_id import get_temporary_chat_session_id
+from open_webui.utils.dsml import normalize_dsml_response, normalize_dsml_stream
 from open_webui.utils.filter import (
     get_filter_functions,
     process_filter_functions,
@@ -242,11 +243,21 @@ async def dispatch_chat_completion(
         else:
             return convert_ollama_response_to_chat_completions(response)
     else:
-        return await generate_openai_chat_completion(
+        response = await generate_openai_chat_completion(
             request=request,
             form_data=form_data,
             user=user,
         )
+        # Some DeepSeek deployments write tool calls as DSML text; turn them into tool_calls.
+        if isinstance(response, StreamingResponse):
+            return StreamingResponse(
+                normalize_dsml_stream(response.body_iterator),
+                status_code=response.status_code,
+                headers=dict(response.headers),
+                media_type=response.media_type,
+                background=response.background,
+            )
+        return normalize_dsml_response(response)
 
 
 async def generate_chat_completion(
