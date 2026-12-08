@@ -4478,6 +4478,17 @@
 			if (shared) return;
 			if (message.error) {
 				bridge?.update();
+				// The call overlay waits for `chat:finish` to stop "speaking" and reopen
+				// the microphone; returning without it left a voice call stuck after a
+				// single failed response until the call was closed.
+				eventTarget.dispatchEvent(
+					new CustomEvent('chat:finish', {
+						detail: {
+							id: message.id,
+							content: getOutputText(message?.output) || removeAllDetails(message?.content ?? '')
+						}
+					})
+				);
 				await processNextInQueue(chatId);
 				return;
 			}
