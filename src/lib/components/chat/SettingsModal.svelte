@@ -525,6 +525,11 @@
 				);
 			}
 
+			// About exposes build and version details; keep it to admins.
+			if (tab.id === 'about') {
+				return $user?.role === 'admin';
+			}
+
 			return true;
 		});
 
@@ -1166,7 +1171,7 @@
 						}}
 					/>
 				{/await}
-			{:else if selectedTab === 'about'}
+			{:else if selectedTab === 'about' && $user?.role === 'admin'}
 				{#await import('./Settings/About.svelte') then { default: About }}
 					<About />
 				{/await}
