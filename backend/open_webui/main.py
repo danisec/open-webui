@@ -555,6 +555,11 @@ async def lifespan(app: FastAPI):
         # Don't hold startup on unreachable servers
         app.state.prefetch_tool_servers = asyncio.create_task(prefetch_tool_servers())
 
+    # Warm the local Whisper model in the background so the first voice turn after a
+    # restart does not pay the load cost; blocking here would hold the readiness probe.
+    # Each worker holds its own model, so each worker warms its own.
+    app.state.whisper_warmup_task = asyncio.create_task(audio.warm_faster_whisper_model(app))
+
     # Mark application as ready to accept traffic from a startup perspective.
     if license_task:
         try:
@@ -594,6 +599,9 @@ async def lifespan(app: FastAPI):
     app.state.periodic_session_pool_cleanup.cancel()
     app.state.periodic_speech_cache_cleanup.cancel()
     app.state.scheduler_worker_loop.cancel()
+
+    if hasattr(app.state, 'whisper_warmup_task'):
+        app.state.whisper_warmup_task.cancel()
 
     await publish_event(request, EVENTS.SYSTEM_SHUTDOWN_COMPLETED, source='system')
 

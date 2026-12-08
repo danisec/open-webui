@@ -10,6 +10,7 @@ import logging
 import mimetypes
 import os
 import threading
+import time
 import uuid
 import wave
 from fnmatch import fnmatch
@@ -301,6 +302,54 @@ def set_faster_whisper_model(model: str, auto_update: bool = False):
             faster_whisper_kwargs['local_files_only'] = False
             whisper_model = WhisperModel(**faster_whisper_kwargs)
     return whisper_model
+
+
+# Guards lazy model construction so the startup warmup and a concurrent first
+# transcription cannot each load a full copy of the model into memory.
+_faster_whisper_model_lock = asyncio.Lock()
+
+
+async def ensure_faster_whisper_model(app):
+    """Return this worker's local Whisper model, loading it once on first use."""
+    if app.state.faster_whisper_model is not None:
+        return app.state.faster_whisper_model
+
+    async with _faster_whisper_model_lock:
+        # Another task may have finished loading while this one waited on the lock.
+        if app.state.faster_whisper_model is None:
+            model = await asyncio.to_thread(set_faster_whisper_model, await Config.get('audio.stt.whisper_model'))
+            # An admin config save may have installed a model while this one loaded.
+            if app.state.faster_whisper_model is None:
+                app.state.faster_whisper_model = model
+    return app.state.faster_whisper_model
+
+
+async def warm_faster_whisper_model(app) -> None:
+    """Load the local Whisper model (and Silero VAD when enabled) ahead of the first voice turn.
+
+    Loading costs ~9.5s on a small CPU host, which otherwise lands on the first
+    transcription after every restart. Never raises: on failure the model still
+    loads lazily on the first request.
+    """
+    if USE_SLIM or (await Config.get('audio.stt.engine') or '') != '':
+        return
+    if not await Config.get('audio.stt.whisper_model'):
+        return
+    try:
+        log.info('Warming local Whisper model...')
+        started = time.monotonic()
+        model = await ensure_faster_whisper_model(app)
+        if model is not None and WHISPER_VAD_FILTER:
+            # Constructing the VAD reads the Silero ONNX graph off disk; it is cached
+            # process-wide by faster-whisper.
+            from faster_whisper.vad import get_vad_model
+
+            await asyncio.to_thread(get_vad_model)
+        log.info('Whisper model warmed in %.2fs', time.monotonic() - started)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        log.warning('Whisper warmup failed, will load lazily on first request: %s', e)
 
 
 class TTSConfigForm(BaseModel):
@@ -1028,12 +1077,7 @@ async def speech(request: Request, user=Depends(get_verified_user)):
 
 
 async def _transcribe_whisper(request, file_path, languages, file_dir, id):
-    if request.app.state.faster_whisper_model is None:
-        request.app.state.faster_whisper_model = await asyncio.to_thread(
-            set_faster_whisper_model, await Config.get('audio.stt.whisper_model')
-        )
-
-    model = request.app.state.faster_whisper_model
+    model = await ensure_faster_whisper_model(request.app)
 
     def _run():
         segments, info = model.transcribe(
