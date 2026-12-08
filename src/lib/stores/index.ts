@@ -495,6 +495,8 @@ type Config = {
 	default_prompt_suggestions_i18n?: Record<string, { suggestion_prompts: PromptSuggestion[] }>;
 	features: {
 		enable_encrypted_channels?: boolean;
+		// Cloudflare Turnstile sign-in gate (public, pre-auth); never carries the secret.
+		turnstile?: { enabled: boolean; site_key: string };
 		slim?: boolean;
 		auth: boolean;
 		auth_trusted_header: boolean;

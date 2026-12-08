@@ -59,9 +59,15 @@
 	let turnstileContainer: HTMLDivElement | null = null;
 	let turnstileScriptPromise: Promise<void> | null = null;
 
+	type TurnstileApi = {
+		render: (container: HTMLElement, options: Record<string, unknown>) => string;
+		reset: (widgetId: string) => void;
+	};
+	const getTurnstile = () => (window as unknown as { turnstile?: TurnstileApi }).turnstile;
+
 	const loadTurnstileScript = () => {
 		if (typeof window === 'undefined') return Promise.resolve();
-		if ((window as any).turnstile) return Promise.resolve();
+		if (getTurnstile()) return Promise.resolve();
 		if (turnstileScriptPromise) return turnstileScriptPromise;
 
 		turnstileScriptPromise = new Promise<void>((resolve, reject) => {
@@ -95,7 +101,7 @@
 			return;
 		}
 
-		const ts = (window as any).turnstile;
+		const ts = getTurnstile();
 		if (!ts || typeof ts.render !== 'function') return;
 
 		turnstileWidgetId = ts.render(turnstileContainer, {
@@ -116,7 +122,7 @@
 
 	const resetTurnstile = () => {
 		turnstileToken = '';
-		const ts = (window as any).turnstile;
+		const ts = getTurnstile();
 		if (ts && turnstileWidgetId) {
 			try {
 				ts.reset(turnstileWidgetId);
