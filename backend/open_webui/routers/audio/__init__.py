@@ -62,6 +62,7 @@ from open_webui.utils.headers import include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import strict_match_mime_type
 from open_webui.utils.session_pool import get_session
+from open_webui.utils.speech_cache import SPEECH_CACHE_DIR, touch_speech_cache_entry
 from pydantic import BaseModel, Field
 
 # pydub needs stdlib audioop (gone in 3.13); keep requires-python capped < 3.13
@@ -81,7 +82,6 @@ MAX_FILE_SIZE: int = MAX_FILE_SIZE_MB * 1024 * 1024
 AZURE_MAX_FILE_SIZE_MB: int = 200
 AZURE_MAX_FILE_SIZE: int = AZURE_MAX_FILE_SIZE_MB * 1024 * 1024
 
-SPEECH_CACHE_DIR = CACHE_DIR / 'audio' / 'speech'
 SPEECH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -136,6 +136,8 @@ TTS_CONFIG_KEYS = {
     'VOICE': 'audio.tts.voice',
     'REALTIME_TTS_PROMPT_TEMPLATE': 'audio.tts.realtime.prompt_template',
     'SPLIT_ON': 'audio.tts.split_on',
+    'CACHE_MAX_AGE_DAYS': 'audio.tts.cache_max_age_days',
+    'CACHE_MAX_SIZE_MB': 'audio.tts.cache_max_size_mb',
     'AZURE_SPEECH_REGION': 'audio.tts.azure.speech_region',
     'AZURE_SPEECH_BASE_URL': 'audio.tts.azure.speech_base_url',
     'AZURE_SPEECH_OUTPUT_FORMAT': 'audio.tts.azure.speech_output_format',
@@ -311,6 +313,8 @@ class TTSConfigForm(BaseModel):
     VOICE: str
     REALTIME_TTS_PROMPT_TEMPLATE: Optional[str] = None
     SPLIT_ON: str
+    CACHE_MAX_AGE_DAYS: int | None = None
+    CACHE_MAX_SIZE_MB: int | None = None
     AZURE_SPEECH_REGION: str
     AZURE_SPEECH_BASE_URL: str
     AZURE_SPEECH_OUTPUT_FORMAT: str
@@ -906,6 +910,25 @@ async def _speech_cache_name(engine: str, body: bytes) -> str:
     return hashlib.sha256(serialized.encode('utf-8')).hexdigest()
 
 
+async def _cached_speech(file_path: Path, engine: str) -> tuple[bool, str | None]:
+    """Return (hit, media_type) for a speech cache entry."""
+    if not file_path.is_file():
+        return False, None
+    content_type = 'audio/wav' if engine == 'openai-realtime' else None
+    if USE_SLIM and engine != 'openai-realtime':
+        try:
+            async with aiofiles.open(file_path.with_suffix('.mime')) as f:
+                content_type = await f.read()
+        except FileNotFoundError:
+            # Audio without its sidecar (cleanup or a crash between the two writes)
+            # cannot be served with the right type: synthesize it again.
+            return False, None
+    # Refresh the entry's age so the periodic cleanup evicts least recently used
+    # audio rather than audio that is still being replayed.
+    touch_speech_cache_entry(file_path)
+    return True, content_type
+
+
 @router.post('/speech')
 async def speech(request: Request, user=Depends(get_verified_user)):
     engine = await Config.get('audio.tts.engine')
@@ -966,7 +989,8 @@ async def speech(request: Request, user=Depends(get_verified_user)):
     file_body_path = SPEECH_CACHE_DIR.joinpath(f'{name}.json')
 
     # Return cached result if available
-    if file_path.is_file():
+    cache_hit, content_type = await _cached_speech(file_path, engine)
+    if cache_hit:
         await publish_event(
             request,
             EVENTS.AUDIO_SPEECH_REQUESTED,
@@ -974,10 +998,6 @@ async def speech(request: Request, user=Depends(get_verified_user)):
             subject_id=name,
             data={'engine': engine, 'cached': True},
         )
-        content_type = 'audio/wav' if engine == 'openai-realtime' else None
-        if USE_SLIM and engine != 'openai-realtime':
-            async with aiofiles.open(file_path.with_suffix('.mime')) as f:
-                content_type = await f.read()
         return FileResponse(file_path, media_type=content_type)
 
     if payload is None:

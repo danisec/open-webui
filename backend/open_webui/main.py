@@ -485,6 +485,11 @@ async def lifespan(app: FastAPI):
     app.state.periodic_usage_pool_cleanup = asyncio.create_task(periodic_usage_pool_cleanup())
     app.state.periodic_session_pool_cleanup = asyncio.create_task(periodic_session_pool_cleanup())
 
+    from open_webui.utils.speech_cache import periodic_speech_cache_cleanup
+
+    # Runs in every worker; a file lock in the cache directory serialises the sweeps.
+    app.state.periodic_speech_cache_cleanup = asyncio.create_task(periodic_speech_cache_cleanup())
+
     from open_webui.utils.automations import scheduler_worker_loop
 
     app.state.scheduler_worker_loop = asyncio.create_task(scheduler_worker_loop(app))
@@ -587,6 +592,7 @@ async def lifespan(app: FastAPI):
     app.state.periodic_socket_authentication.cancel()
     app.state.periodic_usage_pool_cleanup.cancel()
     app.state.periodic_session_pool_cleanup.cancel()
+    app.state.periodic_speech_cache_cleanup.cancel()
     app.state.scheduler_worker_loop.cancel()
 
     await publish_event(request, EVENTS.SYSTEM_SHUTDOWN_COMPLETED, source='system')

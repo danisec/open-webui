@@ -1717,6 +1717,11 @@ REALTIME_CALL_PROMPT_TEMPLATE = os.getenv('REALTIME_CALL_PROMPT_TEMPLATE')
 
 AUDIO_TTS_SPLIT_ON = os.getenv('AUDIO_TTS_SPLIT_ON', 'punctuation')
 
+# Speech cache retention; see open_webui/utils/speech_cache.py. Synthesized audio
+# is otherwise kept forever. 0 disables the corresponding bound.
+AUDIO_TTS_CACHE_MAX_AGE_DAYS = int(os.getenv('AUDIO_TTS_CACHE_MAX_AGE_DAYS', '14'))
+AUDIO_TTS_CACHE_MAX_SIZE_MB = int(os.getenv('AUDIO_TTS_CACHE_MAX_SIZE_MB', '500'))
+
 AUDIO_TTS_AZURE_SPEECH_REGION = os.getenv('AUDIO_TTS_AZURE_SPEECH_REGION', '')
 
 AUDIO_TTS_AZURE_SPEECH_BASE_URL = os.getenv('AUDIO_TTS_AZURE_SPEECH_BASE_URL', '')
@@ -3340,6 +3345,8 @@ DEFAULT_CONFIG = {
     'audio.tts.voice': AUDIO_TTS_VOICE,
     'audio.tts.realtime.prompt_template': REALTIME_TTS_PROMPT_TEMPLATE,
     'audio.tts.split_on': AUDIO_TTS_SPLIT_ON,
+    'audio.tts.cache_max_age_days': AUDIO_TTS_CACHE_MAX_AGE_DAYS,
+    'audio.tts.cache_max_size_mb': AUDIO_TTS_CACHE_MAX_SIZE_MB,
     'audio.tts.azure.speech_region': AUDIO_TTS_AZURE_SPEECH_REGION,
     'audio.tts.azure.speech_base_url': AUDIO_TTS_AZURE_SPEECH_BASE_URL,
     'audio.tts.azure.speech_output_format': AUDIO_TTS_AZURE_SPEECH_OUTPUT_FORMAT,
