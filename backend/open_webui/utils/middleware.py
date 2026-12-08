@@ -119,6 +119,7 @@ from open_webui.utils.memory import (
     review_memory_after_turn,
 )
 from open_webui.utils.misc import (
+    REASONING_CONTENT_PLACEHOLDER,
     add_or_update_system_message,
     add_or_update_user_message,
     convert_output_to_messages,
@@ -137,6 +138,7 @@ from open_webui.utils.misc import (
     get_tool_results,
     is_empty_reply,
     is_raster_image_content_type,
+    is_reasoning_echo_model,
     merge_system_messages,
     prepend_to_first_user_message_content,
     set_last_user_message_content,
@@ -2201,14 +2203,34 @@ async def load_messages_from_db(
     ]
 
 
-def get_reasoning_format(model: dict) -> str | None:
+def has_stored_reasoning(model: dict, messages: list[dict] | None) -> bool:
+    """Whether an earlier assistant turn of this model has a stored reasoning output item."""
+    for message in messages or []:
+        if not isinstance(message, dict) or message.get('role') != 'assistant':
+            continue
+        # Reasoning from another model in the same chat says nothing about this one.
+        if message.get('model') and message.get('model') != model.get('id'):
+            continue
+        output = message.get('output')
+        if isinstance(output, list) and any(
+            isinstance(item, dict) and item.get('type') == 'reasoning' for item in output
+        ):
+            return True
+    return False
+
+
+def get_reasoning_format(model: dict, messages: list[dict] | None = None) -> str | None:
     """
     Determine how reasoning should be included in reconstructed messages.
 
     Returns:
         'thinking': Ollama expects reasoning in the native thinking field.
         'think_tags': wrap reasoning in <think> tags inside content.
-        'reasoning_content': llama.cpp supports reasoning_content as a top-level field.
+        'reasoning_content': llama.cpp supports reasoning_content as a top-level field;
+            reasoning models such as DeepSeek reject a multi-turn request unless
+            earlier assistant turns carry it ("Missing required parameter:
+            messages[N].reasoning_content"). They are recognised by model id
+            (see is_reasoning_echo_model) or by stored reasoning in ``messages``.
         'reasoning': vLLM and OpenRouter accept reasoning as a top-level field.
         None: skip reasoning (safe default for strict providers).
     """
@@ -2219,7 +2241,31 @@ def get_reasoning_format(model: dict) -> str | None:
         return 'reasoning_content'
     if provider in ('vllm', 'openrouter'):
         return 'reasoning'
+    if is_reasoning_echo_model(model) or has_stored_reasoning(model, messages):
+        return 'reasoning_content'
     return None
+
+
+def get_reasoning_replay(model: dict, metadata: dict | None = None, messages: list[dict] | None = None) -> dict:
+    """
+    Reasoning keyword arguments for process_messages_with_output / convert_output_to_messages.
+
+    process_chat_payload stores the result detected from the whole chat in
+    ``metadata['reasoning_replay']`` so later rounds (tool calls, initial output)
+    that only see the current output keep the same format.
+    """
+    if metadata and isinstance(metadata.get('reasoning_replay'), dict):
+        return metadata['reasoning_replay']
+    reasoning_format = get_reasoning_format(model, messages)
+    # Plain llama.cpp connections keep upstream's '' on tool call turns only; detected
+    # reasoning models need the field on every turn, and some routers reject ''.
+    detected = reasoning_format == 'reasoning_content' and (
+        model.get('provider', '') != 'llama.cpp' or is_reasoning_echo_model(model)
+    )
+    return {
+        'reasoning_format': reasoning_format,
+        'reasoning_placeholder': REASONING_CONTENT_PLACEHOLDER if detected else None,
+    }
 
 
 def strip_reasoning_details(output: list) -> list:
@@ -2251,6 +2297,7 @@ def process_messages_with_output(
     messages: list[dict],
     reasoning_format: str | None = None,
     include_file_context: bool = False,
+    reasoning_placeholder: str | None = None,
 ) -> list[dict]:
     """
     Process messages with OR-aligned output items for LLM consumption.
@@ -2295,6 +2342,7 @@ def process_messages_with_output(
                 raw=True,
                 reasoning_format=reasoning_format,
                 flatten_tool_images=True,
+                reasoning_placeholder=reasoning_placeholder,
             )
             if output_messages:
                 processed.extend(output_messages)
@@ -2315,6 +2363,13 @@ def process_messages_with_output(
             'meta',
         ):
             clean_message.pop(key, None)
+        if (
+            reasoning_format == 'reasoning_content'
+            and reasoning_placeholder is not None
+            and clean_message.get('role') == 'assistant'
+            and not clean_message.get('reasoning_content')
+        ):
+            clean_message['reasoning_content'] = reasoning_placeholder
         processed.append(clean_message)
         processed.extend(speech)
 
@@ -2390,6 +2445,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     chat_id = metadata.get('chat_id')
     user_message_id = metadata.get('user_message_id')
     pending_assistant_message = None
+    db_messages = None
     chat = await Chats.get_chat_metadata_by_id(chat_id) if is_saved_chat_id(chat_id) else None
     is_note_chat = bool(chat and (chat.meta or {}).get('internal') is True and (chat.meta or {}).get('type') == 'note')
     use_builtin_tools = is_note_chat or (
@@ -2546,9 +2602,15 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         if message.get('role') == 'assistant' and isinstance(output, list):
             message['output'] = strip_tool_images(message['output'], model)
 
+    # Detect reasoning models from the whole chain, which for saved chats is the DB chain
+    # with its stored output (the frontend payload may not carry it).
+    metadata['reasoning_replay'] = get_reasoning_replay(
+        model,
+        messages=[*form_data.get('messages', []), *([pending_assistant_message] if pending_assistant_message else [])],
+    )
     form_data['messages'] = process_messages_with_output(
         form_data.get('messages', []),
-        reasoning_format=get_reasoning_format(model),
+        **metadata['reasoning_replay'],
         include_file_context=metadata['include_file_context'],
     )
     form_data['messages'] = sanitize_tool_pairs(form_data['messages'])
@@ -3299,7 +3361,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         if isinstance(assistant_message.get('output'), list):
             assistant_message['output'] = strip_tool_images(assistant_message['output'], model)
         form_data['messages'].extend(
-            process_messages_with_output([assistant_message], reasoning_format=get_reasoning_format(model))
+            process_messages_with_output([assistant_message], **get_reasoning_replay(model, metadata))
         )
         await convert_url_images_to_base64(form_data, user=user)
 
@@ -3335,7 +3397,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     sanitize_tool_pairs(
                         process_messages_with_output(
                             compacted,
-                            reasoning_format=get_reasoning_format(model),
+                            **get_reasoning_replay(model, metadata),
                             include_file_context=metadata['include_file_context'],
                         )
                     )
@@ -3371,7 +3433,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         )
     if initial_output:
         form_data['messages'].extend(
-            convert_output_to_messages(initial_output, raw=True, reasoning_format=get_reasoning_format(model))
+            convert_output_to_messages(initial_output, raw=True, **get_reasoning_replay(model, metadata))
         )
     metadata['initial_output'] = initial_output
 
@@ -3613,7 +3675,9 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
         'messages': copy.deepcopy(
             [
                 *form_data['messages'],
-                *process_messages_with_output([assistant_message], reasoning_format=get_reasoning_format(model)),
+                *process_messages_with_output(
+                    [assistant_message], **get_reasoning_replay(model, metadata, [assistant_message])
+                ),
             ]
         ),
     }
@@ -6558,14 +6622,14 @@ async def streaming_chat_response_handler(response, ctx):
                             new_form_data['messages'] = convert_output_to_messages(
                                 strip_reasoning_details(strip_tool_images(output, model)),
                                 raw=True,
-                                reasoning_format=get_reasoning_format(model),
+                                **get_reasoning_replay(model, metadata, [{'role': 'assistant', 'output': output}]),
                             )
                             new_form_data['previous_response_id'] = last_response_id
                         else:
                             tool_messages = convert_output_to_messages(
                                 strip_tool_images(output, model),
                                 raw=True,
-                                reasoning_format=get_reasoning_format(model),
+                                **get_reasoning_replay(model, metadata, [{'role': 'assistant', 'output': output}]),
                                 flatten_tool_images=True,
                             )
 
@@ -6889,7 +6953,9 @@ async def streaming_chat_response_handler(response, ctx):
                                     *convert_output_to_messages(
                                         strip_tool_images(output, model),
                                         raw=True,
-                                        reasoning_format=get_reasoning_format(model),
+                                        **get_reasoning_replay(
+                                            model, metadata, [{'role': 'assistant', 'output': output}]
+                                        ),
                                         flatten_tool_images=True,
                                     ),
                                 ],

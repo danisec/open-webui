@@ -399,6 +399,55 @@ def get_provider_function(item: dict) -> dict:
     }
 
 
+# Sent as reasoning_content for earlier assistant turns of a reasoning model that
+# have no stored reasoning. Some OpenAI-compatible routers reject an empty string.
+REASONING_CONTENT_PLACEHOLDER = '...'
+
+# Families whose upstream rejects a multi-turn request unless every earlier assistant
+# turn carries reasoning_content. Matched on word boundaries so ids such as
+# 'grok-4-fast-reasoning' or 'command-r-plus' are left alone.
+_REASONING_ECHO_TOKEN_RE = re.compile(r'(?<![a-z0-9])(?:r1|reflection|commandcode|beam)(?![a-z0-9])')
+_DEEPSEEK_RE = re.compile(r'(?<![a-z0-9])deepseek')
+_DEEPSEEK_THINKING_RE = re.compile(r'(?<![a-z0-9])(?:reasoner|think|thinking|speciale)(?![a-z0-9])')
+# v3.1, v3.2, v3p1 (Fireworks), v4, v4.1, ...; DeepSeek thinks by default from V3.1 on.
+_MODEL_VERSION_RE = re.compile(r'(?<![a-z0-9])v(\d+)(?:[.p](\d+))?(?![0-9])')
+
+
+def _is_reasoning_echo_model_id(model_id: str) -> bool:
+    model_id = model_id.lower()
+    if _REASONING_ECHO_TOKEN_RE.search(model_id):
+        return True
+    if not _DEEPSEEK_RE.search(model_id):
+        return False
+    if _DEEPSEEK_THINKING_RE.search(model_id):
+        return True
+    return any((int(major), int(minor or 0)) >= (3, 1) for major, minor in _MODEL_VERSION_RE.findall(model_id))
+
+
+def is_reasoning_echo_model(model: dict | str | None) -> bool:
+    """
+    Whether the model belongs to a family (DeepSeek R1/reasoner/V3.1+, reflection, ...)
+    that needs reasoning_content on every earlier assistant turn.
+
+    Accepts a model id or a model dict; for a dict, a workspace model's
+    ``info.base_model_id`` is checked too, so aliases of such a model match.
+    """
+    if isinstance(model, dict):
+        info = model.get('info')
+        candidates = [model.get('id'), info.get('base_model_id') if isinstance(info, dict) else None]
+    else:
+        candidates = [model]
+    return any(isinstance(candidate, str) and _is_reasoning_echo_model_id(candidate) for candidate in candidates)
+
+
+def fill_reasoning_content(messages: list | None, placeholder: str = REASONING_CONTENT_PLACEHOLDER) -> list | None:
+    """Give every assistant message without reasoning_content the placeholder, in place."""
+    for message in messages or []:
+        if isinstance(message, dict) and message.get('role') == 'assistant' and not message.get('reasoning_content'):
+            message['reasoning_content'] = placeholder
+    return messages
+
+
 def merge_tool_call_batches(output: list[dict]) -> list[dict]:
     """Replay each batch under its original provider ID with one ordered, combined result."""
     batches = {}
@@ -469,6 +518,7 @@ def convert_output_to_messages(
     raw: bool = False,
     reasoning_format: str | None = None,
     flatten_tool_images: bool = False,
+    reasoning_placeholder: str | None = None,
 ) -> list[dict]:
     """
     Convert OR-aligned output items to OpenAI Chat Completion-format messages.
@@ -493,6 +543,9 @@ def convert_output_to_messages(
               (for vLLM and OpenRouter).
         flatten_tool_images: Move tool output images into a following user
             message for Chat Completions providers.
+        reasoning_placeholder: With ``'reasoning_content'``, the value for
+            every assistant turn without stored reasoning (reasoning models
+            such as DeepSeek). When None, only tool call turns get ``''``.
     """
     if not output or not isinstance(output, list):
         return []
@@ -519,6 +572,9 @@ def convert_output_to_messages(
 
         if reasoning_format in pending_reasoning:
             message[reasoning_format] = '\n'.join(pending_reasoning[reasoning_format])
+        elif reasoning_format == 'reasoning_content' and reasoning_placeholder is not None:
+            # Detected reasoning models need reasoning_content on every assistant turn.
+            message['reasoning_content'] = reasoning_placeholder
         elif pending_tool_calls and reasoning_format == 'reasoning_content':
             # DeepSeek rejects a tool call turn without reasoning_content.
             message['reasoning_content'] = ''

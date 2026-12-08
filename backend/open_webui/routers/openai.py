@@ -46,7 +46,13 @@ from open_webui.utils.audit import set_audit_model
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies, include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
-from open_webui.utils.misc import convert_logit_bias_input_to_json, get_provider_function, merge_tool_call_batches
+from open_webui.utils.misc import (
+    convert_logit_bias_input_to_json,
+    fill_reasoning_content,
+    get_provider_function,
+    is_reasoning_echo_model,
+    merge_tool_call_batches,
+)
 from open_webui.utils.model_ids import strip_provider_model_prefix
 from open_webui.utils.payload import (
     apply_model_params_to_body_openai,
@@ -1619,6 +1625,15 @@ async def generate_chat_completion(
         else:
             request_url = f'{url}/chat/completions'
     requested_model = payload.get('model')
+    # Reasoning models (DeepSeek, ...) reject a multi-turn request unless every earlier
+    # assistant turn carries reasoning_content, also for API clients that bypass the
+    # middleware's history replay. vLLM/OpenRouter use their own `reasoning` field.
+    if (
+        not is_responses
+        and api_config.get('provider') not in ('vllm', 'openrouter')
+        and is_reasoning_echo_model(requested_model)
+    ):
+        fill_reasoning_content(payload.get('messages'))
     # For Chat Completions, strip image parts from multimodal tool messages
     # (Chat Completions doesn't support images in tool content).
     if not is_responses and 'messages' in payload:
