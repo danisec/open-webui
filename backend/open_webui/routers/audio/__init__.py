@@ -1996,6 +1996,144 @@ async def get_available_voices(request) -> dict:
     return {}
 
 
+# ─────────────────────────── TTS health probe ───────────────────────────
+# Short-lived per-worker cache so a UI that checks on every message cannot hammer
+# a dead upstream.
+_TTS_HEALTH_CACHE: dict = {'at': 0.0, 'value': None}
+_TTS_HEALTH_TTL = 15.0
+# Engines whose speech route is `<base>/audio/speech`: a 404 there means a wrong base URL.
+_TTS_SPEECH_ROUTE_ENGINES = ('openai', 'mistral')
+
+
+def _classify_tts_probe(status: int | None, error: str | None, speech_route: bool) -> tuple[bool, str]:
+    """Turn a probe outcome into (available, reason).
+
+    Any HTTP answer proves the server is up; only some answers prove it cannot
+    serve speech. A 401/403 is a credential problem, not an outage, and saying so
+    keeps an admin from looking in the wrong place.
+    """
+    if status is not None:
+        if status < 400 or status == 405:
+            # 405: the speech route exists but does not allow OPTIONS.
+            return True, f'reachable (HTTP {status})'
+        if status in (401, 403):
+            return False, f'reachable but rejected the API key (HTTP {status})'
+        if status == 404 and speech_route:
+            return False, 'has no /audio/speech route (HTTP 404): check the base URL'
+        if status >= 500:
+            return False, f'responded HTTP {status}'
+        return True, f'reachable (HTTP {status})'
+
+    reason = (error or '').lower()
+    if 'timed out' in reason:
+        return False, f'did not respond in time ({error})'
+    if 'refused' in reason:
+        return False, 'refused the connection (nothing listening)'
+    return False, 'unreachable' + (f' ({error})' if error else '')
+
+
+async def _probe_tts_upstream(url: str, api_key: str, timeout: float) -> tuple[int | None, str | None]:
+    """Probe `url` without synthesising anything. Returns (http_status, error); never raises.
+
+    OPTIONS on the speech route itself, not `/models`: that is an LLM catalogue
+    route a dedicated TTS server need not implement (one answered 404 there while
+    serving audio normally). A 5xx is re-checked once with HEAD to rule out a fluke.
+    """
+    headers = {'Authorization': f'Bearer {api_key or ""}'}
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
+    try:
+        session = await get_session()
+        status = None
+        for method in ('OPTIONS', 'HEAD'):
+            async with session.request(
+                method, url, timeout=client_timeout, ssl=AIOHTTP_CLIENT_SESSION_SSL, headers=headers
+            ) as r:
+                status = r.status
+            if status < 500:
+                break
+        return status, None
+    except TimeoutError:
+        return None, f'timed out after {timeout:.0f}s'
+    except aiohttp.ClientConnectorError:
+        return None, 'connection refused'
+    except Exception as exc:
+        return None, type(exc).__name__
+
+
+async def _tts_probe_targets(engine: str) -> list[str] | None:
+    """URLs to probe for `engine`; None when the engine cannot be probed over HTTP."""
+    if engine == 'openai':
+        # Not _tts_base_url_candidates(): a probe must not advance the round-robin cursor.
+        urls = _split_base_urls(await Config.get('audio.tts.openai.api_base_url'))
+        return [f'{url}/audio/speech' for url in urls]
+    if engine == 'mistral':
+        base = (await Config.get('audio.tts.mistral.api_base_url') or 'https://api.mistral.ai/v1').rstrip('/')
+        return [f'{base}/audio/speech']
+    if engine == 'azure':
+        region = await Config.get('audio.tts.azure.speech_region') or 'eastus'
+        base = await Config.get('audio.tts.azure.speech_base_url') or f'https://{region}.tts.speech.microsoft.com'
+        return [f'{base.rstrip("/")}/cognitiveservices/v1']
+    if engine == 'elevenlabs':
+        return [f'{ELEVENLABS_API_BASE_URL}/v1/text-to-speech']
+    return None
+
+
+async def _tts_health() -> dict:
+    """Probe the configured TTS upstream(s). Cached briefly, never raises.
+
+    `checked` and `details` name upstream URLs and are for admins only.
+    """
+    now = time.monotonic()
+    cached = _TTS_HEALTH_CACHE.get('value')
+    if cached is not None and now - _TTS_HEALTH_CACHE['at'] < _TTS_HEALTH_TTL:
+        return {**cached, 'cached': True}
+
+    engine = await Config.get('audio.tts.engine') or ''
+    result = {'available': True, 'engine': engine, 'checked': [], 'reason': None, 'details': [], 'cached': False}
+
+    targets = await _tts_probe_targets(engine)
+    if targets is None:
+        # Local engines (browser, transformers) and the websocket-based realtime engine.
+        result['reason'] = 'not probed for this engine'
+    elif not targets:
+        result.update(available=False, reason='no text-to-speech server is configured')
+    else:
+        api_key = await Config.get('audio.tts.openai.api_key') if engine == 'openai' else ''
+        timeout = float(os.environ.get('TTS_HEALTH_TIMEOUT', '4'))
+        result['checked'] = targets
+        for url in targets:
+            status, error = await _probe_tts_upstream(url, api_key, timeout)
+            ok, reason = _classify_tts_probe(status, error, engine in _TTS_SPEECH_ROUTE_ENGINES)
+            result['details'].append(f'{url}: {reason}')
+            result['reason'] = reason
+            if ok:
+                break
+        else:
+            result['available'] = False
+
+    _TTS_HEALTH_CACHE.update({'at': now, 'value': result})
+    return result
+
+
+@router.get('/tts/health')
+async def get_tts_health(request: Request, user=Depends(get_verified_user)):
+    """Report whether the configured TTS upstream is reachable.
+
+    The UI checks this before offering Read Aloud, so an outage disables the
+    button with the reason instead of letting the user wait for a failure.
+    Upstream URLs are only included for admins.
+    """
+    health = await _tts_health()
+    detail = '; '.join(health['details']) if user.role == 'admin' else health['reason']
+    return {
+        'available': health['available'],
+        'engine': health['engine'],
+        'checked': health['checked'] if user.role == 'admin' else [],
+        'detail': detail or health['reason'],
+        'cached': health['cached'],
+    }
+
+
 @router.get('/voices')
 async def get_voices(request: Request, user=Depends(get_verified_user)):
     return {'voices': [{'id': k, 'name': v} for k, v in (await get_available_voices(request)).items()]}

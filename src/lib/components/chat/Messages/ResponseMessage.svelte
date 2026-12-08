@@ -21,7 +21,7 @@
 	import { generateTags } from '$lib/apis';
 
 	import { config, settings, TTSWorker, user, visibleControls } from '$lib/stores';
-	import { synthesizeOpenAISpeech } from '$lib/apis/audio';
+	import { synthesizeOpenAISpeech, getTtsHealth } from '$lib/apis/audio';
 	import { imageGenerations } from '$lib/apis/images';
 	import {
 		copyToClipboard as _copyToClipboard,
@@ -251,6 +251,31 @@
 
 	let loadingSpeech = false;
 	let speakAbort: AbortController | null = null;
+
+	// TTS availability. A dead upstream used to surface only after the user clicked
+	// Read Aloud and waited; checking up front turns that into a disabled button with
+	// the actual reason. Only server-side engines are checked.
+	let ttsAvailable: boolean | null = null;
+	let ttsDetail: string | null = null;
+	let ttsChecked = false;
+
+	const checkTts = async () => {
+		if (ttsChecked) return;
+		ttsChecked = true;
+		const health = await getTtsHealth(localStorage.token);
+		ttsAvailable = health?.available ?? null;
+		ttsDetail = health?.detail ?? null;
+	};
+
+	$: if (
+		message?.done &&
+		!readOnly &&
+		!ttsChecked &&
+		($config?.audio?.tts?.engine ?? '') !== '' &&
+		$settings?.audio?.tts?.engine !== 'browser-kokoro'
+	) {
+		checkTts();
+	}
 	let getVoicesLoop: ReturnType<typeof setInterval> | undefined;
 
 	let showRateComment = false;
@@ -306,6 +331,16 @@
 			? ($settings?.audio?.tts?.voice ?? $config?.audio?.tts?.voice)
 			: $config?.audio?.tts?.voice);
 
+	// Prefer the real reason: the upstream being down is the usual cause, and the
+	// generic message sends people looking in the wrong place.
+	const showSpeechFailure = () => {
+		if (ttsAvailable === false && ttsDetail) {
+			toast.error(`${$i18n.t('Text-to-speech is unavailable')}: ${ttsDetail}`);
+		} else {
+			toast.error($i18n.t('Audio playback failed'));
+		}
+	};
+
 	const speak = async () => {
 		const content = visibleResponseContent;
 		if (!content.trim().length) {
@@ -354,7 +389,7 @@
 
 				if (event === 'error') {
 					speakAbort?.abort();
-					toast.error($i18n.t('Audio playback failed'));
+					showSpeechFailure();
 				}
 			};
 
@@ -437,7 +472,7 @@
 			if (signal.aborted) return;
 
 			if (enqueued === 0) {
-				toast.error($i18n.t('Audio playback failed'));
+				showSpeechFailure();
 				speaking = false;
 				loadingSpeech = false;
 				return;
@@ -1247,14 +1282,21 @@
 								</Tooltip>
 
 								{#if !readOnly && ($user?.role === 'admin' || ($user?.permissions?.chat?.tts ?? true))}
-									<Tooltip content={$i18n.t('Read Aloud')} placement="bottom">
+									<Tooltip
+										content={ttsAvailable === false
+											? $i18n.t('Text-to-speech is unavailable') +
+												(ttsDetail ? `: ${ttsDetail}` : '')
+											: $i18n.t('Read Aloud')}
+										placement="bottom"
+									>
 										<button
 											aria-label={$i18n.t('Read Aloud')}
 											aria-pressed={speaking}
+											disabled={ttsAvailable === false && !speaking && !loadingSpeech}
 											id="speak-button-{message.id}"
 											class="{isLastMessage || ($settings?.highContrastMode ?? false)
 												? 'visible'
-												: 'hover-reveal'} inline-flex size-7 shrink-0 items-center justify-center p-1.5 hover:bg-base-1000/5 dark:hover:bg-base-0/5 rounded-lg dark:hover:text-base-400 hover:text-base-600 transition"
+												: 'hover-reveal'} inline-flex size-7 shrink-0 items-center justify-center p-1.5 hover:bg-base-1000/5 dark:hover:bg-base-0/5 rounded-lg dark:hover:text-base-400 hover:text-base-600 transition disabled:opacity-40 disabled:cursor-not-allowed"
 											on:click={() => {
 												if (loadingSpeech || speaking) {
 													stopAudio();

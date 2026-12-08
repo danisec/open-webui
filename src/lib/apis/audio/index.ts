@@ -179,6 +179,54 @@ export const getModels = async (token: string = ''): Promise<AvailableModelsResp
 	return res;
 };
 
+export type TtsHealth = {
+	available: boolean;
+	engine: string;
+	checked: string[];
+	detail: string | null;
+	cached?: boolean;
+};
+
+const TTS_HEALTH_TTL_MS = 15000;
+let ttsHealthRequest: { at: number; promise: Promise<TtsHealth> } | null = null;
+
+/**
+ * Ask the backend whether the configured TTS upstream is reachable.
+ *
+ * Every rendered response asks, so concurrent and recent calls share one request.
+ * Never throws: an unreachable server IS the answer, so a network error is reported
+ * as `available: false` rather than surfacing as an exception the UI must catch.
+ */
+export const getTtsHealth = async (token: string = ''): Promise<TtsHealth> => {
+	const now = Date.now();
+	if (ttsHealthRequest && now - ttsHealthRequest.at < TTS_HEALTH_TTL_MS) {
+		return ttsHealthRequest.promise;
+	}
+
+	const promise = fetch(`${AUDIO_API_BASE_URL}/tts/health`, {
+		method: 'GET',
+		headers: {
+			'Content-Type': 'application/json',
+			Authorization: `Bearer ${token}`
+		}
+	})
+		.then(async (res) => {
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			return (await res.json()) as TtsHealth;
+		})
+		.catch((err) => {
+			console.error('TTS health check failed', err);
+			return {
+				available: false,
+				engine: '',
+				checked: [],
+				detail: 'could not reach the server to check TTS'
+			};
+		});
+	ttsHealthRequest = { at: now, promise };
+	return promise;
+};
+
 export const getVoices = async (token: string = '') => {
 	let error = null;
 
