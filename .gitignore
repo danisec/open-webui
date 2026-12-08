@@ -316,3 +316,10 @@ cypress/screenshots
 # Local temporary fixtures and screenshots
 /tmp/
 /artifacts/
+
+# local debug backups
+*.bak.*
+
+# generated architecture artifacts (source: docs/architecture/open-webui.architecture.json)
+docs/architecture/open-webui-architecture.html
+docs/architecture/open-webui-architecture.visual-check.json
