@@ -27,6 +27,8 @@
 		copyToClipboard as _copyToClipboard,
 		approximateToHumanReadable,
 		getMessageContentParts,
+		buildTtsChapters,
+		formatSpeechDuration,
 		sanitizeResponseContent,
 		createMessagesList,
 		formatMessageTimestamp,
@@ -35,6 +37,7 @@
 		removeAllDetails,
 		isInternalMessage
 	} from '$lib/utils';
+	import type { TtsChapter } from '$lib/utils';
 	import { WEBUI_API_BASE_URL, WEBUI_BASE_URL } from '$lib/constants';
 	import { resolveLocalizedModelName } from '$lib/utils/localizedContent';
 	import { isTemporaryChatId } from '$lib/utils/chatId';
@@ -255,6 +258,12 @@
 	// TTS availability. A dead upstream used to surface only after the user clicked
 	// Read Aloud and waited; checking up front turns that into a disabled button with
 	// the actual reason. Only server-side engines are checked.
+	// Chapter picker: one entry per ~25s of speech instead of one per sentence, so
+	// a long answer stays navigable.
+	let showChapters = false;
+	let chapters: TtsChapter[] = [];
+	let activeChapter = -1;
+
 	let ttsAvailable: boolean | null = null;
 	let ttsDetail: string | null = null;
 	let ttsChecked = false;
@@ -306,6 +315,36 @@
 		speaking = false;
 		speakingIdx = undefined;
 		loadingSpeech = false;
+		activeChapter = -1;
+	};
+
+	/**
+	 * Open the chapter list, building it on first use. Chapters are derived from the
+	 * same parts the player uses, so an entry maps straight onto a chunk range.
+	 */
+	const toggleChapters = () => {
+		if (showChapters) {
+			showChapters = false;
+			return;
+		}
+
+		const content = visibleResponseContent;
+		if (!content.trim().length) {
+			toast.info($i18n.t('No content to speak'));
+			return;
+		}
+
+		const parts = getMessageContentParts(content, $config?.audio?.tts?.split_on ?? 'punctuation');
+		chapters = buildTtsChapters(parts);
+		showChapters = chapters.length > 0;
+	};
+
+	// Play from the chosen chapter to the end of the message: stopping at the chapter
+	// boundary made picking a chapter end silently after ~25s.
+	const speakChapter = (index: number) => {
+		const chapter = chapters[index];
+		if (!chapter) return;
+		speak({ fromPart: chapter.partIndexes[0], chapterIndex: index });
 	};
 
 	const IMAGE_FILE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg', '.avif'];
@@ -341,7 +380,7 @@
 		}
 	};
 
-	const speak = async () => {
+	const speak = async (range?: { fromPart: number; chapterIndex?: number }) => {
 		const content = visibleResponseContent;
 		if (!content.trim().length) {
 			toast.info($i18n.t('No content to speak'));
@@ -352,6 +391,7 @@
 		speakAbort = new AbortController();
 		const { signal } = speakAbort;
 
+		activeChapter = range?.chapterIndex ?? -1;
 		speaking = true;
 
 		if ($config.audio.tts.engine === '' && $settings.audio?.tts?.engine !== 'browser-kokoro') {
@@ -386,6 +426,7 @@
 				speaking = false;
 				speakingIdx = undefined;
 				loadingSpeech = false;
+				activeChapter = -1;
 
 				if (event === 'error') {
 					speakAbort?.abort();
@@ -394,10 +435,26 @@
 			};
 
 			loadingSpeech = true;
-			const messageContentParts: string[] = getMessageContentParts(
+			const allParts: string[] = getMessageContentParts(
 				content,
 				$config?.audio?.tts?.split_on ?? 'punctuation'
 			);
+			// A chapter request synthesizes only from its first part onwards.
+			const fromPart = range && Number.isInteger(range.fromPart) ? range.fromPart : 0;
+			const messageContentParts = allParts.slice(fromPart);
+
+			// Absolute part index of each queued chunk. A sentence that failed to
+			// synthesize is skipped, so the queue position alone would drift.
+			const queuedParts: number[] = [];
+			// Highlight the chapter being spoken as playback runs past the chosen one.
+			if ($audioQueue) {
+				$audioQueue.onChunkStarted = (position: number) => {
+					const part = queuedParts[position];
+					if (part === undefined || !chapters.length) return;
+					const idx = chapters.findIndex((c) => c.partIndexes.includes(part));
+					if (idx !== -1) activeChapter = idx;
+				};
+			}
 
 			if (!messageContentParts.length) {
 				toast.info($i18n.t('No content to speak'));
@@ -414,14 +471,15 @@
 			// A sentence that fails to synthesize is skipped so the rest of the message
 			// is still spoken; only a message where nothing could be synthesized fails.
 			let enqueued = 0;
-			const enqueue = (url: string) => {
+			const enqueue = (url: string, part: number) => {
 				// A chunk that arrives after cancellation must not be queued, and its
 				// object URL has to be released or it leaks.
 				if (signal.aborted) {
 					if (url.startsWith('blob:')) URL.revokeObjectURL(url);
 					return false;
 				}
-				$audioQueue.enqueue(url);
+				queuedParts.push(fromPart + part);
+				$audioQueue?.enqueue(url);
 				enqueued++;
 				loadingSpeech = false;
 				return true;
@@ -438,7 +496,7 @@
 					await $TTSWorker.init();
 				}
 
-				for (const [, sentence] of messageContentParts.entries()) {
+				for (const [part, sentence] of messageContentParts.entries()) {
 					if (signal.aborted) return;
 
 					const url = await $TTSWorker
@@ -448,10 +506,10 @@
 							return null;
 						});
 
-					if (url && !enqueue(url)) return;
+					if (url && !enqueue(url, part)) return;
 				}
 			} else {
-				for (const [, sentence] of messageContentParts.entries()) {
+				for (const [part, sentence] of messageContentParts.entries()) {
 					if (signal.aborted) return;
 
 					try {
@@ -462,7 +520,7 @@
 						const blob = await res.blob();
 						if (!blob.size) continue;
 
-						if (!enqueue(URL.createObjectURL(blob))) return;
+						if (!enqueue(URL.createObjectURL(blob), part)) return;
 					} catch (error) {
 						console.error(error);
 					}
@@ -1378,6 +1436,38 @@
 									</Tooltip>
 								{/if}
 
+								{#if !readOnly && ($user?.role === 'admin' || ($user?.permissions?.chat?.tts ?? true))}
+									<Tooltip content={$i18n.t('Play from chapter')} placement="bottom">
+										<button
+											aria-label={$i18n.t('Play from chapter')}
+											aria-expanded={showChapters}
+											id="chapters-button-{message.id}"
+											class="{isLastMessage || ($settings?.highContrastMode ?? false)
+												? 'visible'
+												: 'hover-reveal'} {showChapters
+												? 'bg-base-1000/5 dark:bg-base-0/10'
+												: ''} inline-flex size-7 shrink-0 items-center justify-center p-1.5 hover:bg-base-1000/5 dark:hover:bg-base-0/5 rounded-lg dark:hover:text-base-400 hover:text-base-600 transition"
+											on:click={toggleChapters}
+										>
+											<svg
+												xmlns="http://www.w3.org/2000/svg"
+												fill="none"
+												viewBox="0 0 24 24"
+												stroke-width="2.3"
+												stroke="currentColor"
+												class="size-4"
+												aria-hidden="true"
+											>
+												<path
+													stroke-linecap="round"
+													stroke-linejoin="round"
+													d="M8.25 6.75h12M8.25 12h12m-12 5.25h12M3.75 6.75h.007v.008H3.75V6.75zm.375 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zM3.75 12h.007v.008H3.75V12zm.375 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm-.375 5.25h.007v.008H3.75v-.008zm.375 0a.375.375 0 11-.75 0 .375.375 0 01.75 0z"
+												/>
+											</svg>
+										</button>
+									</Tooltip>
+								{/if}
+
 								{#if Object.keys(message.usage ?? {}).some((key) => key !== 'incomplete') && $visibleControls['chat.usage']}
 									{@const usage = JSON.stringify(message.usage, null, 2)
 										.replace(/"([^(")"]+)":/g, '$1:')
@@ -1873,6 +1963,51 @@
 							{/if}
 						{/if}
 					</div>
+
+					{#if message.done && showChapters && chapters.length > 0}
+						<div
+							class="mt-2 w-full rounded-xl border border-base-100/30 dark:border-base-850/30 p-2 max-h-72 overflow-y-auto"
+							role="group"
+							aria-label={$i18n.t('Play from chapter')}
+						>
+							<button
+								class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left text-sm font-medium hover:bg-base-1000/5 dark:hover:bg-base-0/5 transition"
+								on:click={() => speak()}
+							>
+								<svg
+									xmlns="http://www.w3.org/2000/svg"
+									fill="currentColor"
+									viewBox="0 0 24 24"
+									class="size-4 shrink-0"
+									aria-hidden="true"
+								>
+									<path d="M8 5v14l11-7z" />
+								</svg>
+								<span>{$i18n.t('Play all')}</span>
+								<span class="ml-auto text-xs text-base-500 tabular-nums">
+									{formatSpeechDuration(chapters.reduce((sum, c) => sum + c.seconds, 0))}
+								</span>
+							</button>
+							{#each chapters as chapter, i (i)}
+								<button
+									class="w-full flex items-start gap-2 px-2 py-1.5 rounded-lg text-left text-sm transition {activeChapter ===
+									i
+										? 'bg-base-1000/5 dark:bg-base-0/10'
+										: 'hover:bg-base-1000/5 dark:hover:bg-base-0/5'}"
+									aria-current={activeChapter === i ? 'true' : undefined}
+									on:click={() => speakChapter(i)}
+									title={chapter.preview}
+								>
+									<span class="shrink-0 w-4 text-xs text-base-500 tabular-nums mt-0.5">{i + 1}</span
+									>
+									<span class="flex-1 min-w-0 truncate">{chapter.preview}</span>
+									<span class="shrink-0 text-xs text-base-500 tabular-nums mt-0.5">
+										{formatSpeechDuration(chapter.seconds)}
+									</span>
+								</button>
+							{/each}
+						</div>
+					{/if}
 
 					{#if message.done && showRateComment}
 						{#key message?.annotation?.rating}
