@@ -1628,6 +1628,18 @@ WHISPER_MULTILINGUAL = os.getenv('WHISPER_MULTILINGUAL', 'False').lower() == 'tr
 
 WHISPER_LANGUAGE = os.getenv('WHISPER_LANGUAGE', '').lower() or None
 
+# Languages to re-decode with when an auto-detected decode is unconvincing. Comma
+# separated, so `en,id` lets a clip detected as either language be re-checked
+# against the other. Empty (the default) disables the retry.
+WHISPER_LANGUAGE_FALLBACK = [
+    lang.strip().lower() for lang in os.getenv('WHISPER_LANGUAGE_FALLBACK', '').split(',') if lang.strip()
+]
+
+# Mean per-token logprob below which an auto-detected decode is retried. Decodes
+# that agreed with the audio measured -0.19 to -0.33 in production; decodes in the
+# wrong language measured -0.48 to -1.11.
+WHISPER_LANGUAGE_RETRY_LOGPROB = float(os.getenv('WHISPER_LANGUAGE_RETRY_LOGPROB', '-0.4'))
+
 # Add Deepgram configuration
 DEEPGRAM_API_KEY = os.getenv('DEEPGRAM_API_KEY', '')
 

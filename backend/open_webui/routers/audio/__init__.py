@@ -37,6 +37,8 @@ from open_webui.config import (
     ELEVENLABS_API_BASE_URL,
     WHISPER_COMPUTE_TYPE,
     WHISPER_LANGUAGE,
+    WHISPER_LANGUAGE_FALLBACK,
+    WHISPER_LANGUAGE_RETRY_LOGPROB,
     WHISPER_MODEL_AUTO_UPDATE,
     WHISPER_MODEL_DIR,
     WHISPER_MULTILINGUAL,
@@ -1076,19 +1078,87 @@ async def speech(request: Request, user=Depends(get_verified_user)):
     return response
 
 
+def _decode_whisper(model, file_path, language):
+    """Decode once; return (text, avg_logprob, detected_language).
+
+    avg_logprob (mean per-token log probability) is None when VAD left nothing to
+    decode. A decode fighting the audio (wrong language) scores well below one that
+    agrees with it, which makes it usable for choosing between language hypotheses.
+
+    Temperature fallback is disabled on purpose: faster-whisper re-decodes a
+    window at rising temperatures when its heuristics reject a result, and each
+    rung is a full decode. Measured on 22s of audio with 2 CPU cores: 26.6s when
+    the whole ladder ran, 8.2s with defaults, 3.9s at temperature 0 - with
+    identical transcripts. A bad decode instead shows up as a poor avg_logprob,
+    which drives the deliberate language retry in `_transcribe_whisper`.
+    """
+    segments, info = model.transcribe(
+        file_path,
+        beam_size=5,
+        vad_filter=WHISPER_VAD_FILTER,
+        language=language,
+        multilingual=WHISPER_MULTILINGUAL,
+        temperature=0.0,
+        # A one-shot voice turn has no useful previous-window context, and carrying
+        # it can push a repeated or looping clip into worse decodes.
+        condition_on_previous_text=False,
+    )
+    segments = list(segments)
+    log.info(
+        "Detected language '%s' with probability %f (requested %s)",
+        info.language,
+        info.language_probability,
+        language,
+    )
+    if not segments:
+        return '', None, info.language
+    avg_logprob = sum(segment.avg_logprob for segment in segments) / len(segments)
+    return ''.join(segment.text for segment in segments), avg_logprob, info.language
+
+
+def _retry_whisper_languages(model, file_path, transcript, avg_logprob, detected):
+    """Re-decode an unconvincing auto-detected transcript in each fallback language.
+
+    Whisper picks the language from the start of the clip and locks it; on a 2-4s
+    voice turn that guess is unreliable (English decoded as Indonesian and vice
+    versa, once at p=0.95, so detection probability is no trigger). The decode's
+    own confidence is: keep the first fallback that beats the original.
+    """
+    for retry_language in WHISPER_LANGUAGE_FALLBACK:
+        if retry_language == detected:
+            # Re-decoding the detected language would reproduce the same result.
+            continue
+        alt_text, alt_logprob, _ = _decode_whisper(model, file_path, retry_language)
+        if alt_logprob is not None and alt_logprob > avg_logprob:
+            log.info(
+                "Retried decode as '%s' (avg_logprob %.3f > %.3f); keeping it",
+                retry_language,
+                alt_logprob,
+                avg_logprob,
+            )
+            return alt_text
+        log.info(
+            "Retried decode as '%s' but kept '%s' (avg_logprob %s <= %.3f)",
+            retry_language,
+            detected,
+            f'{alt_logprob:.3f}' if alt_logprob is not None else 'none',
+            avg_logprob,
+        )
+    return transcript
+
+
 async def _transcribe_whisper(request, file_path, languages, file_dir, id):
     model = await ensure_faster_whisper_model(request.app)
+    requested = languages[0]
 
     def _run():
-        segments, info = model.transcribe(
-            file_path,
-            beam_size=5,
-            vad_filter=WHISPER_VAD_FILTER,
-            language=languages[0],
-            multilingual=WHISPER_MULTILINGUAL,
-        )
-        log.info("Detected language '%s' with probability %f", info.language, info.language_probability)
-        return ''.join([segment.text for segment in list(segments)])
+        transcript, avg_logprob, detected = _decode_whisper(model, file_path, requested)
+        # Only auto-detected decodes are second-guessed: a pinned language (user
+        # setting or WHISPER_LANGUAGE) is never retried, and a confident decode
+        # never pays for a second pass.
+        if requested is None and avg_logprob is not None and avg_logprob < WHISPER_LANGUAGE_RETRY_LOGPROB:
+            transcript = _retry_whisper_languages(model, file_path, transcript, avg_logprob, detected)
+        return transcript
 
     transcript = await asyncio.to_thread(_run)
     data = {'text': transcript.strip()}
