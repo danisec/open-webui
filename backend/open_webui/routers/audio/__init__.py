@@ -5,6 +5,7 @@ import base64
 import hashlib
 import html
 import io
+import json
 import logging
 import mimetypes
 import os
@@ -835,6 +836,76 @@ _TTS_ENGINES = {
 }
 
 
+def _canonical(value):
+    """Recursively normalise mappings so equal data always serialises to the same bytes.
+
+    Keys are stringified and ordered, and tuples become lists, because the speech
+    cache key is a hash of the serialised bytes.
+    """
+    if isinstance(value, dict):
+        return {str(k): _canonical(value[k]) for k in sorted(value, key=str)}
+    if isinstance(value, (list, tuple)):
+        return [_canonical(v) for v in value]
+    return value
+
+
+# Request fields every engine overrides from config, so they never change the audio.
+_SPEECH_CACHE_IGNORED_FIELDS = frozenset({'model'})
+
+
+async def _speech_cache_name(engine: str, body: bytes) -> str:
+    """Cache key for a non-realtime speech request.
+
+    Hashing the raw request body made identical speech miss the cache whenever
+    key order, whitespace or an ignored optional field (`model`) differed: in
+    production 305 Read Aloud syntheses over 40 minutes produced 305 distinct
+    keys. The body is parsed and re-serialised canonically instead.
+
+    Every request field that reaches the upstream is kept, and every setting that
+    changes the rendered audio is folded in: model, voice default, OpenAI params
+    and base URLs, Azure output format / base URL / region, Mistral base URL (the
+    settings upstream #35312 added) and the slim flag. Changing any of them must
+    not replay stale audio.
+    """
+    try:
+        parsed = JSONCodec.loads(body) if body else {}
+    except Exception:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+
+    request_fields = {k: v for k, v in parsed.items() if k not in _SPEECH_CACHE_IGNORED_FIELDS}
+    request_fields['input'] = parsed.get('input', '')
+    voice = parsed.get('voice') or ''
+    if not voice and engine in ('openai', 'azure'):
+        # These engines fall back to the configured voice, so an omitted voice and
+        # the explicit default render the same audio.
+        voice = await Config.get('audio.tts.voice') or ''
+    request_fields['voice'] = voice
+
+    key_material = {
+        'engine': str(engine),
+        'model': str(await Config.get('audio.tts.model') or ''),
+        'request': request_fields,
+        'openai': {
+            # Order-insensitive: round-robin spreads requests across the whole pool.
+            'base_urls': sorted(_split_base_urls(await Config.get('audio.tts.openai.api_base_url'))),
+            'params': await Config.get('audio.tts.openai.params') or {},
+        },
+        'azure': {
+            'output_format': str(await Config.get('audio.tts.azure.speech_output_format') or ''),
+            'base_url': str(await Config.get('audio.tts.azure.speech_base_url') or ''),
+            'region': str(await Config.get('audio.tts.azure.speech_region') or ''),
+        },
+        'mistral': {'base_url': str(await Config.get('audio.tts.mistral.api_base_url') or '')},
+        'slim': bool(USE_SLIM),
+    }
+    # stdlib json with fixed separators, not JSONCodec: the key must not change when
+    # ENABLE_ORJSON is toggled (orjson and stdlib emit different separators).
+    serialized = json.dumps(_canonical(key_material), sort_keys=True, separators=(',', ':'), default=str)
+    return hashlib.sha256(serialized.encode('utf-8')).hexdigest()
+
+
 @router.post('/speech')
 async def speech(request: Request, user=Depends(get_verified_user)):
     engine = await Config.get('audio.tts.engine')
@@ -888,17 +959,7 @@ async def speech(request: Request, user=Depends(get_verified_user)):
         )
         name = hashlib.sha256(JSONCodec.dumps({'engine': engine, **payload}).encode('utf-8')).hexdigest()
     else:
-        name = hashlib.sha256(
-            body
-            + str(engine).encode('utf-8')
-            + str(await Config.get('audio.tts.model')).encode('utf-8')
-            + str(await Config.get('audio.tts.openai.api_base_url')).encode('utf-8')
-            + str(await Config.get('audio.tts.openai.params')).encode('utf-8')
-            + str(await Config.get('audio.tts.azure.speech_output_format')).encode('utf-8')
-            + str(await Config.get('audio.tts.azure.speech_base_url')).encode('utf-8')
-            + str(await Config.get('audio.tts.mistral.api_base_url')).encode('utf-8')
-            + (b':slim' if USE_SLIM else b'')
-        ).hexdigest()
+        name = await _speech_cache_name(engine, body)
 
     extension = 'wav' if engine == 'openai-realtime' else 'mp3'
     file_path = SPEECH_CACHE_DIR.joinpath(f'{name}.{extension}')
