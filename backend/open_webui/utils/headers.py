@@ -20,6 +20,7 @@ from open_webui.env import (
     FORWARD_USER_INFO_HEADER_USER_NAME,
     FORWARD_USER_INFO_HEADER_USER_ROLE,
 )
+from open_webui.models.config import Config
 from open_webui.models.groups import Groups
 from open_webui.utils.aws import AWS_SIGV4
 from open_webui.utils.oauth import get_system_oauth_token
@@ -27,6 +28,29 @@ from open_webui.utils.oauth import get_system_oauth_token
 log = logging.getLogger(__name__)
 
 USER_GROUPS_PLACEHOLDERS = ('{{USER_GROUPS}}', '{{USER_GROUP_IDS}}')
+
+# Outbound User-Agent is a global admin setting (Settings -> Connections). It is
+# read per request (with a short cache) so a change applies without a restart.
+GLOBAL_USER_AGENT_KEY = 'ui.user_agent'
+_GLOBAL_USER_AGENT_CACHE: dict[str, Any] = {'value': None, 'ts': 0.0}
+_GLOBAL_USER_AGENT_TTL = 5.0  # seconds; keeps the DB read off the hot path
+
+
+async def get_global_user_agent() -> str:
+    """Return the configured outbound User-Agent, or '' when unset."""
+    now = time.time()
+    if _GLOBAL_USER_AGENT_CACHE['value'] is not None and now - _GLOBAL_USER_AGENT_CACHE['ts'] < _GLOBAL_USER_AGENT_TTL:
+        return _GLOBAL_USER_AGENT_CACHE['value']
+    value = ''
+    try:
+        raw = await Config.get(GLOBAL_USER_AGENT_KEY)
+        if isinstance(raw, str):
+            value = raw.strip()
+    except Exception:
+        log.exception('Failed to read global User-Agent')
+    _GLOBAL_USER_AGENT_CACHE['value'] = value
+    _GLOBAL_USER_AGENT_CACHE['ts'] = now
+    return value
 
 
 def normalize_bearer_token(token: Any) -> str:
@@ -228,6 +252,13 @@ async def get_headers_and_cookies(
 
     if token:
         headers['Authorization'] = f'Bearer {token}'
+
+    # Global outbound User-Agent (Settings -> Connections), applied as a default
+    # so every model request carries the chosen client identity instead of
+    # aiohttp's own. A per-connection custom header still overrides it below.
+    global_user_agent = await get_global_user_agent()
+    if global_user_agent:
+        headers['User-Agent'] = global_user_agent
 
     if config.get('headers') and isinstance(config.get('headers'), dict):
         custom_headers = await get_custom_headers(config.get('headers'), user, metadata, request=request)

@@ -7,7 +7,7 @@ from open_webui.env import (
     ENABLE_FORWARD_USER_INFO_HEADERS,
 )
 from open_webui.models.users import UserModel
-from open_webui.utils.headers import include_user_info_headers
+from open_webui.utils.headers import get_global_user_agent, include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.proxy_config import request_proxy_kwargs
 from open_webui.utils.session_pool import get_session
@@ -52,9 +52,11 @@ async def get_anthropic_models(url: str, key: str, user: UserModel = None, proxy
 
     try:
         session = await get_session(proxy)
+        global_user_agent = await get_global_user_agent()
         headers = {
             'x-api-key': key,
             'anthropic-version': ANTHROPIC_VERSION,
+            **({'User-Agent': global_user_agent} if global_user_agent else {}),
         }
 
         if ENABLE_FORWARD_USER_INFO_HEADERS and user:

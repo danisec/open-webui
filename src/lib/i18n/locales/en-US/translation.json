@@ -3674,6 +3674,8 @@
 	"settings.admin.connections.ollamaApi.label": "Ollama",
 	"settings.admin.connections.openaiApi.description": "Turn all OpenAI-compatible connections on or off. Each connection can also be turned off on its own.",
 	"settings.admin.connections.openaiApi.label": "OpenAI-Compatible",
+	"settings.admin.connections.outboundUserAgent.description": "User-Agent sent with every model request (chat and API keys). Pick a preset or type a custom value.",
+	"settings.admin.connections.outboundUserAgent.label": "Outbound User-Agent",
 	"settings.admin.connections.refreshModels.label": "Refresh",
 	"settings.admin.connections.searchProviders.label": "Search providers",
 	"settings.admin.connections.sections.userConnections.title": "User Connections",

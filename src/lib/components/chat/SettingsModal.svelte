@@ -417,7 +417,8 @@
 				// $i18n.t('settings.admin.connections.manageOpenaiApiConnections.label')
 				// $i18n.t('settings.admin.connections.manageOllamaApiConnections.label')
 				'settings.admin.connections.manage',
-				'settings.admin.connections.addConnection.'
+				'settings.admin.connections.addConnection.',
+				'settings.admin.connections.outboundUserAgent.'
 			]
 		},
 		{

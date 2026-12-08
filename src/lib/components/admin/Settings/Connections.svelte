@@ -30,7 +30,11 @@
 	import XMark from '$lib/components/icons/XMark.svelte';
 	import FilterMenu from '$lib/components/workspace/common/FilterMenu.svelte';
 	import CatalogModal from '$lib/components/common/CatalogModal.svelte';
-	import { getConnectionsCatalog } from '$lib/apis/configs';
+	import {
+		getConnectionsCatalog,
+		getConnectionsConfig,
+		setConnectionsConfig
+	} from '$lib/apis/configs';
 	import { catalogLogoImage } from '$lib/utils';
 
 	const i18n: any = getContext('i18n');
@@ -62,6 +66,40 @@
 
 	// The two global switches sit under a collapsed Advanced row; each connection has its own switch.
 	let showAdvanced = false;
+
+	// Global connection settings (shared with Models > Cache base model list); only the outbound
+	// User-Agent is edited here, but the whole object is posted back so nothing else is reset.
+	let connectionsConfig: { GLOBAL_USER_AGENT?: string } | null = null;
+
+	// Outbound User-Agent presets. Client versions drift fast, so a preset only fills the editable
+	// input below and is never locked. 'default' sends no UA, leaving aiohttp's own value.
+	const USER_AGENT_PRESETS = [
+		{ id: 'default', label: 'Default (aiohttp)', value: '' },
+		{ id: 'claude-cli', label: 'Claude Code CLI', value: 'claude-cli/2.0.1 (external, cli)' },
+		{
+			id: 'codex',
+			label: 'Codex CLI',
+			value: 'codex_cli_rs/0.106.0 (Linux; x86_64) xterm-256color'
+		},
+		{ id: 'opencode', label: 'OpenCode', value: 'opencode/0.1.0' },
+		{ id: 'cline', label: 'Cline', value: 'Cline/3.0.0' },
+		{ id: 'cursor', label: 'Cursor', value: 'Cursor/1.0.0' }
+	];
+
+	const matchUserAgentPreset = (value: string) =>
+		USER_AGENT_PRESETS.find((p) => p.value === (value ?? ''))?.id ?? 'custom';
+
+	const updateConnectionsConfigHandler = async () => {
+		if (!connectionsConfig) return;
+		const res = await setConnectionsConfig(localStorage.token, connectionsConfig).catch((error) => {
+			toast.error(`${error}`);
+			return null;
+		});
+		if (res) {
+			connectionsConfig = res;
+			toast.success($i18n.t('Connections settings updated'));
+		}
+	};
 
 	// Search, filter and sort over both connection types; each row keeps its index in its own list.
 	let searchValue = '';
@@ -174,6 +212,10 @@
 		if ($user?.role === 'admin') {
 			let ollamaConfig: any = {};
 			let openaiConfig: any = {};
+
+			getConnectionsConfig(localStorage.token)
+				.then((res) => (connectionsConfig = res))
+				.catch((error) => console.error(error));
 
 			await Promise.all([
 				(async () => {
@@ -504,6 +546,41 @@
 									ariaLabelledbyId={labelId}
 								/>
 							</AdminSettingRow>
+
+							{#if connectionsConfig}
+								<AdminSettingRow
+									label={$i18n.t('settings.admin.connections.outboundUserAgent.label')}
+									description={$i18n.t('settings.admin.connections.outboundUserAgent.description')}
+									let:labelId
+								>
+									<select
+										id={`${labelId}-control`}
+										class="w-full rounded-lg bg-transparent pe-5 text-xs text-end outline-hidden"
+										value={matchUserAgentPreset(connectionsConfig.GLOBAL_USER_AGENT ?? '')}
+										on:change={(e) => {
+											const preset = USER_AGENT_PRESETS.find((p) => p.id === e.currentTarget.value);
+											if (preset && connectionsConfig) {
+												connectionsConfig.GLOBAL_USER_AGENT = preset.value;
+												updateConnectionsConfigHandler();
+											}
+										}}
+									>
+										{#each USER_AGENT_PRESETS as preset (preset.id)}
+											<option value={preset.id}>{preset.label}</option>
+										{/each}
+										<option value="custom">{$i18n.t('Custom')}</option>
+									</select>
+								</AdminSettingRow>
+								<input
+									class="w-full rounded-lg bg-transparent py-1 text-xs outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700"
+									placeholder="claude-cli/2.0.1 (external, cli)"
+									aria-label={$i18n.t('settings.admin.connections.outboundUserAgent.label')}
+									bind:value={connectionsConfig.GLOBAL_USER_AGENT}
+									on:change={() => updateConnectionsConfigHandler()}
+									autocomplete="off"
+									spellcheck="false"
+								/>
+							{/if}
 						</div>
 					{/if}
 				</div>

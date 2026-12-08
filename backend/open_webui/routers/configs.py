@@ -54,6 +54,7 @@ log = logging.getLogger(__name__)
 
 CONNECTIONS_CONFIG_KEYS = {
     'ENABLE_BASE_MODELS_CACHE': 'models.base_models_cache',
+    'GLOBAL_USER_AGENT': 'ui.user_agent',
 }
 CODE_EXECUTION_CONFIG_KEYS = {
     'ENABLE_CODE_EXECUTION': 'code_execution.enable',
@@ -166,6 +167,9 @@ async def set_interface_visibility(request: Request, form_data: InterfaceVisibil
 
 class ConnectionsConfigForm(BaseModel):
     ENABLE_BASE_MODELS_CACHE: bool
+    # Outbound User-Agent applied to every model request. Empty means "let the
+    # HTTP client use its default" (aiohttp's Python/<ver> aiohttp/<ver>).
+    GLOBAL_USER_AGENT: str = ''
 
 
 @router.get('/connections', response_model=ConnectionsConfigForm)

@@ -51,7 +51,12 @@ from open_webui.utils.api_key_rotation import (
 )
 from open_webui.utils.audit import set_audit_model
 from open_webui.utils.auth import get_admin_user, get_verified_user
-from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies, include_user_info_headers
+from open_webui.utils.headers import (
+    bearer_auth_header,
+    get_global_user_agent,
+    get_headers_and_cookies,
+    include_user_info_headers,
+)
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import (
     convert_logit_bias_input_to_json,
@@ -118,8 +123,10 @@ async def send_get_request(
         if request and config:
             headers, cookies = await get_headers_and_cookies(request, url, key, config, user=user)
         else:
+            global_user_agent = await get_global_user_agent()
             headers = {
                 **({'Authorization': f'Bearer {key}'} if key else {}),
+                **({'User-Agent': global_user_agent} if global_user_agent else {}),
             }
             cookies = None
 
