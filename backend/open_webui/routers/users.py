@@ -7,8 +7,9 @@ import logging
 import time
 from collections import Counter
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse, Response
@@ -373,6 +374,58 @@ class UserUsagePeriod(BaseModel):
     days: int
 
 
+class UserUsageBucketEntry(BaseModel):
+    """One rollup bucket: a day, an ISO week or a calendar month.
+
+    `prompt_tokens` is the input the model read with cache included, the
+    denominator of the bucket's cache rate. `cached_tokens` is part of it and
+    neither is ever added to `total_tokens`.
+    """
+
+    key: str
+    start_date: int
+    end_date: int
+    messages: int = 0
+    assistant_messages: int = 0
+    assistant_messages_with_usage: int = 0
+    chats: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    prompt_tokens: int = 0
+    total_tokens: int = 0
+
+
+class UserUsageBuckets(BaseModel):
+    """Day/week/month rollups over the requested window, for the period cards."""
+
+    daily: list[UserUsageBucketEntry] = Field(default_factory=list)
+    weekly: list[UserUsageBucketEntry] = Field(default_factory=list)
+    monthly: list[UserUsageBucketEntry] = Field(default_factory=list)
+
+
+class UserUsageCacheStats(BaseModel):
+    """Cache hit rate over the window. `cached_tokens` is a subset of `input_tokens`."""
+
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    hit_ratio: float = 0
+    tokens_saved: int = 0
+
+
+class UserUsageCoverage(BaseModel):
+    """How many replies in the window actually carried token data.
+
+    Lets the panel say "tokens measured since <date>" instead of presenting a
+    partial sum as a lifetime total. Only assistant replies carry usage.
+    """
+
+    first_usage_at: Optional[int] = None
+    assistant_messages: int = 0
+    assistant_messages_with_usage: int = 0
+    coverage_ratio: float = 0
+
+
 class UserUsageResponse(BaseModel):
     totals: UserUsageTotals
     heatmap: list[UserUsageHeatmapEntry]
@@ -383,10 +436,116 @@ class UserUsageResponse(BaseModel):
     top_tools: list[UserUsageToolEntry] = []
     period: UserUsagePeriod
     first_message_at: Optional[int] = None
+    buckets: UserUsageBuckets = Field(default_factory=UserUsageBuckets)
+    cache: UserUsageCacheStats = Field(default_factory=UserUsageCacheStats)
+    coverage: UserUsageCoverage = Field(default_factory=UserUsageCoverage)
 
 
 def _week_start(date: datetime) -> datetime:
     return date - timedelta(days=date.weekday())
+
+
+_BUCKET_SUM_FIELDS = (
+    'messages',
+    'assistant_messages',
+    'assistant_messages_with_usage',
+    'chats',
+    'input_tokens',
+    'output_tokens',
+    'cached_tokens',
+    'prompt_tokens',
+)
+
+
+def _usage_timezone(name: Optional[str]) -> tzinfo:
+    try:
+        return ZoneInfo(name) if name else UTC
+    except (ZoneInfoNotFoundError, ValueError):
+        return UTC
+
+
+def _rollup_buckets(daily: list[dict], granularity: str, tz: Optional[tzinfo] = None) -> list[dict]:
+    """Fold per-day usage rows into day, ISO-week or calendar-month buckets.
+
+    A week is the sum of its days and a month the sum of its days, so the
+    granularities can never disagree. `start_date`/`end_date` bound the bucket
+    in the user's timezone, the same one the day keys were computed in.
+
+    `chats` is summed, not de-duplicated across days: a chat spanning two days
+    counts once per day, matching the heatmap in the same panel.
+    """
+    tz = tz or UTC
+    buckets: dict[str, dict] = {}
+    for row in daily:
+        day = datetime.strptime(row['date'], '%Y-%m-%d')
+        if granularity == 'daily':
+            start, key, end = day, row['date'], day + timedelta(days=1)
+        elif granularity == 'weekly':
+            start = _week_start(day)
+            key, end = start.strftime('%Y-%m-%d'), start + timedelta(days=7)
+        elif granularity == 'monthly':
+            start = day.replace(day=1)
+            key, end = start.strftime('%Y-%m'), (start + timedelta(days=32)).replace(day=1)
+        else:
+            raise ValueError(f'unsupported granularity: {granularity}')
+
+        entry = buckets.setdefault(
+            key,
+            {
+                'key': key,
+                'start_date': int(start.replace(tzinfo=tz).timestamp()),
+                'end_date': int(end.replace(tzinfo=tz).timestamp()) - 1,
+                **dict.fromkeys(_BUCKET_SUM_FIELDS, 0),
+            },
+        )
+        for field in _BUCKET_SUM_FIELDS:
+            entry[field] += int(row.get(field) or 0)
+
+    for entry in buckets.values():
+        # Cached tokens are part of the input already; adding them would double count.
+        entry['total_tokens'] = entry['input_tokens'] + entry['output_tokens']
+    return [buckets[key] for key in sorted(buckets)]
+
+
+def _cache_stats(rows: list[dict]) -> dict:
+    """Cache hit rate over the given rows: cached / prompt, guarded and capped at 100%.
+
+    `prompt_tokens` includes cache reads even for providers that report them
+    outside `input_tokens`; rows without it fall back to `input_tokens`.
+    """
+    cached = sum(int(row.get('cached_tokens') or 0) for row in rows)
+    prompt = sum(int(row.get('prompt_tokens', row.get('input_tokens')) or 0) for row in rows)
+    cached = min(cached, prompt)
+    return {
+        'input_tokens': prompt,
+        'cached_tokens': cached,
+        'hit_ratio': round(cached / prompt * 100, 1) if prompt else 0,
+        'tokens_saved': cached,
+    }
+
+
+def _messages_with_usage(rows: list[dict]) -> int:
+    """Assistant replies that actually carried token data."""
+    return sum(int(row.get('assistant_messages_with_usage') or 0) for row in rows)
+
+
+def _first_usage_timestamp(rows: list[dict], tz: Optional[tzinfo] = None) -> Optional[int]:
+    """Start of the earliest day that carried token data."""
+    days = [row['date'] for row in rows if row.get('assistant_messages_with_usage')]
+    if not days:
+        return None
+    return int(datetime.strptime(min(days), '%Y-%m-%d').replace(tzinfo=tz or UTC).timestamp())
+
+
+def _coverage(rows: list[dict], tz: Optional[tzinfo] = None) -> dict:
+    assistant_messages = sum(int(row.get('assistant_messages') or 0) for row in rows)
+    with_usage = _messages_with_usage(rows)
+    return {
+        'first_usage_at': _first_usage_timestamp(rows, tz),
+        'assistant_messages': assistant_messages,
+        'assistant_messages_with_usage': with_usage,
+        'coverage_ratio': round(with_usage / assistant_messages * 100, 1) if assistant_messages else 0,
+    }
 
 
 def _build_weekly_heatmap(heatmap: list[dict]) -> list[dict]:
@@ -816,6 +975,10 @@ async def get_user_usage_by_session_user(
     top_models = await ChatMessages.get_user_top_models(user.id, period_start, period_end, db=db)
     top_tools = await ChatMessages.get_user_top_tools(user.id, period_start, period_end, db=db)
     first_message_at = await ChatMessages.get_user_first_message_created_at(user.id, db=db)
+    usage_buckets = await ChatMessages.get_user_usage_buckets(
+        user.id, period_start, period_end, timezone=user.timezone, db=db
+    )
+    usage_tz = _usage_timezone(user.timezone)
 
     streaks = _calculate_streaks(heatmap)
     total_messages = period_summary.get('messages', 0)
@@ -857,6 +1020,13 @@ async def get_user_usage_by_session_user(
         top_tools=top_tools,
         period=UserUsagePeriod(start_date=period_start, end_date=period_end, days=period_days),
         first_message_at=first_message_at,
+        buckets=UserUsageBuckets(
+            daily=_rollup_buckets(usage_buckets, 'daily', usage_tz),
+            weekly=_rollup_buckets(usage_buckets, 'weekly', usage_tz),
+            monthly=_rollup_buckets(usage_buckets, 'monthly', usage_tz),
+        ),
+        cache=UserUsageCacheStats(**_cache_stats(usage_buckets)),
+        coverage=UserUsageCoverage(**_coverage(usage_buckets, usage_tz)),
     )
 
 

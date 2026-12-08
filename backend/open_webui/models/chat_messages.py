@@ -10,7 +10,7 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from open_webui.internal.db import Base, get_async_db_context
-from open_webui.utils.response import normalize_usage
+from open_webui.utils.response import normalize_usage, usage_counter
 from open_webui.utils.session_records import has_pending_tool_approval, normalize_tool_output, recorded_timestamp
 from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import (
@@ -93,6 +93,53 @@ def _token_columns(dialect: str):
         func.coalesce(extract('input_tokens'), extract('prompt_tokens')),
         func.coalesce(extract('output_tokens'), extract('completion_tokens')),
     )
+
+
+def cached_token_split(usage: Any) -> tuple[int, int]:
+    """Return (cached_tokens, prompt_tokens) for one stored usage object.
+
+    Kept apart from `_token_columns`, whose two-value shape other readers
+    unpack, and computed in Python because the answer depends on which keys
+    the provider sent, not on one JSON path:
+
+    * OpenAI-style usage counts cache hits inside `prompt_tokens` and reports
+      them under `prompt_tokens_details.cached_tokens` (or `cached_tokens`).
+    * Anthropic-style usage keeps `cache_read_input_tokens` and
+      `cache_creation_input_tokens` OUT of `input_tokens`, so the prompt the
+      model actually read is the sum of the three.
+
+    `prompt_tokens` is the denominator of the cache rate. Cached tokens are
+    clamped to it so a provider that reports odd numbers can never push the
+    rate above 100%. Neither value is meant to be added to a token total.
+    """
+    if not isinstance(usage, dict):
+        return 0, 0
+
+    def first(*values) -> Optional[int]:
+        return next((n for value in values if (n := usage_counter(value)) is not None), None)
+
+    def detail(key: str, field: str) -> Any:
+        value = usage.get(key)
+        return value.get(field) if isinstance(value, dict) else None
+
+    cache_read = first(usage.get('cache_read_input_tokens'))
+    cached = first(
+        usage.get('cached_tokens'),
+        cache_read,
+        detail('prompt_tokens_details', 'cached_tokens'),
+        detail('input_tokens_details', 'cached_tokens'),
+    )
+    input_tokens = first(usage.get('input_tokens'), usage.get('prompt_tokens')) or 0
+
+    cache_outside_input = (
+        cache_read is not None and 'prompt_tokens' not in usage and 'prompt_tokens_details' not in usage
+    )
+    if cache_outside_input:
+        prompt = input_tokens + cache_read + (first(usage.get('cache_creation_input_tokens')) or 0)
+    else:
+        prompt = input_tokens
+
+    return min(cached or 0, prompt), prompt
 
 
 def _daily_usage_bucket(dialect: str, bucket_offset: int):
@@ -937,6 +984,88 @@ class ChatMessageTable:
             )
             value = result.scalar()
             return int(_normalize_timestamp(value)) if value else None
+
+    async def get_user_usage_buckets(
+        self,
+        user_id: str,
+        start_date: int,
+        end_date: int,
+        timezone: Optional[str] = None,
+        db: Optional[AsyncSession] = None,
+    ) -> list[dict]:
+        """Per-day usage with the token split kept intact.
+
+        `get_user_daily_usage` folds every token into one `tokens` number, which
+        is enough for the heatmap but cannot say how much was input, output or
+        cache. This keeps the split so the router can roll the same numbers up
+        to weeks and months without a second query.
+
+        A reply counts as carrying usage only when a token field is present:
+        legacy rows hold the JSON literal `null`, which `usage IS NOT NULL`
+        would count. Rows stamped `created_at = 0` (backfilled without a time)
+        are skipped like the heatmap skips them. Idle days are omitted; the
+        caller aggregates.
+        """
+        async with get_async_db_context(db) as db:
+            tz = _timezone(timezone)
+            bind = await db.connection()
+            dialect = bind.dialect.name
+            input_tokens, output_tokens = _token_columns(dialect)
+
+            stmt = select(
+                ChatMessage.created_at,
+                ChatMessage.chat_id,
+                ChatMessage.role,
+                ChatMessage.usage,
+                input_tokens.label('input_tokens'),
+                output_tokens.label('output_tokens'),
+            ).filter(
+                ChatMessage.user_id == user_id,
+                ChatMessage.created_at >= start_date,
+                ChatMessage.created_at <= end_date,
+                ChatMessage.created_at > 0,
+            )
+
+            result = await db.execute(stmt)
+            buckets: dict[str, dict] = {}
+            for row in result.all():
+                date = _date_key(row.created_at, tz)
+                entry = buckets.setdefault(
+                    date,
+                    {
+                        'date': date,
+                        'messages': 0,
+                        'assistant_messages': 0,
+                        'assistant_messages_with_usage': 0,
+                        'chat_ids': set(),
+                        'input_tokens': 0,
+                        'output_tokens': 0,
+                        'cached_tokens': 0,
+                        'prompt_tokens': 0,
+                    },
+                )
+                entry['messages'] += 1
+                entry['chat_ids'].add(row.chat_id)
+                if row.role != 'assistant':
+                    continue
+                entry['assistant_messages'] += 1
+                if row.input_tokens is None and row.output_tokens is None:
+                    continue
+                cached, prompt = cached_token_split(row.usage)
+                entry['assistant_messages_with_usage'] += 1
+                entry['input_tokens'] += int(row.input_tokens or 0)
+                entry['output_tokens'] += int(row.output_tokens or 0)
+                entry['cached_tokens'] += cached
+                entry['prompt_tokens'] += prompt
+
+            return [
+                {
+                    **{key: value for key, value in item.items() if key != 'chat_ids'},
+                    'chats': len(item['chat_ids']),
+                    'tokens': item['input_tokens'] + item['output_tokens'],
+                }
+                for item in sorted(buckets.values(), key=lambda x: x['date'])
+            ]
 
     async def get_user_daily_usage(
         self,

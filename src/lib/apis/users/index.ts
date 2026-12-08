@@ -704,6 +704,23 @@ export type UserUsageHeatmapEntry = {
 	models: Record<string, number>;
 };
 
+export type UserUsageBucketEntry = {
+	key: string;
+	start_date: number;
+	end_date: number;
+	messages: number;
+	assistant_messages: number;
+	assistant_messages_with_usage: number;
+	chats: number;
+	input_tokens: number;
+	output_tokens: number;
+	// Part of the input, never extra: not added to total_tokens.
+	cached_tokens: number;
+	// Input read with cache included, the denominator of the cache rate.
+	prompt_tokens: number;
+	total_tokens: number;
+};
+
 export type UserUsageResponse = {
 	totals: {
 		lifetime_tokens: number;
@@ -745,6 +762,24 @@ export type UserUsageResponse = {
 		days: number;
 	};
 	first_message_at: number | null;
+	// Optional: a server without the period rollup omits them and the panel hides the cards.
+	buckets?: {
+		daily: UserUsageBucketEntry[];
+		weekly: UserUsageBucketEntry[];
+		monthly: UserUsageBucketEntry[];
+	};
+	cache?: {
+		input_tokens: number;
+		cached_tokens: number;
+		hit_ratio: number;
+		tokens_saved: number;
+	};
+	coverage?: {
+		first_usage_at: number | null;
+		assistant_messages: number;
+		assistant_messages_with_usage: number;
+		coverage_ratio: number;
+	};
 };
 
 export const getUserUsage = async (
