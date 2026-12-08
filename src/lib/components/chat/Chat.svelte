@@ -3148,11 +3148,12 @@
 		const nextContentParts = (final ? messageContentParts : messageContentParts.slice(0, -1)).slice(
 			sentContentPartCount
 		);
+		// Speak a fragment as soon as it is intelligible. The old 4-word / 50-character
+		// floor held short replies ("Yes, of course.") until the whole response had
+		// streamed, which is exactly the shape a spoken answer usually takes. Only
+		// punctuation debris (under 12 characters) is still held back.
 		const pendingContentPartIndex = nextContentParts.findIndex(
-			(content) =>
-				!final &&
-				ttsSplitOn === 'punctuation' &&
-				(content.split(/\s+/).length < 4 || content.length < 50)
+			(content) => !final && ttsSplitOn === 'punctuation' && content.trim().length < 12
 		);
 		const dispatchContentParts =
 			pendingContentPartIndex === -1
