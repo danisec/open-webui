@@ -283,6 +283,22 @@
 		loadingSpeech = false;
 	};
 
+	const IMAGE_FILE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg', '.avif'];
+
+	// Tool results sometimes carry only {type: 'file', url, name}; render a preview
+	// when the URL/name clearly points at an image.
+	const isImageFile = (
+		file: { type?: string; content_type?: string; url?: string; name?: string } | null
+	) => {
+		if (!file) return false;
+		if (file.type === 'image') return true;
+		if ((file?.content_type ?? '').startsWith('image/')) return true;
+		const raw = String(file.url || file.name || '');
+		if (raw.startsWith('data:image/')) return true;
+		const path = raw.split('?')[0].split('#')[0].toLowerCase();
+		return IMAGE_FILE_EXTENSIONS.some((ext) => path.endsWith(ext));
+	};
+
 	// Resolve voice: model-specific > user settings > config default
 	const getVoiceId = () =>
 		model?.info?.meta?.tts?.voice ??
@@ -822,7 +838,7 @@
 							<div class="my-1 w-full flex overflow-x-auto gap-2 flex-wrap">
 								{#each message.files.filter( (f) => ['image', 'video', 'file'].includes(f.type) ) as file}
 									<div>
-										{#if file.type === 'image' || (file?.content_type ?? '').startsWith('image/')}
+										{#if isImageFile(file)}
 											<Image src={file.url} alt={file.name || $i18n.t('Generated Image')} />
 										{:else if file.type === 'video' || (file?.content_type ?? '').startsWith('video/')}
 											<!-- svelte-ignore a11y-media-has-caption -->
