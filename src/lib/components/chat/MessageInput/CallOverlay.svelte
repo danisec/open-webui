@@ -644,7 +644,7 @@
 				}
 
 				let settled = false;
-				const finish = async (e: Event | Error | null = null) => {
+				const finish = (e: Event | Error | null = null) => {
 					if (settled) {
 						return;
 					}
@@ -657,7 +657,6 @@
 					audioElement.onerror = null;
 					audioElement.onpause = null;
 
-					await new Promise((r) => setTimeout(r, 100));
 					resolve(e);
 				};
 
@@ -805,7 +804,6 @@
 							const audio = audioCache.get(content);
 							await playAudio(audio); // Here ensure that playAudio is indeed correct method to execute
 							console.log(`Played audio for content: ${content}`);
-							await new Promise((resolve) => setTimeout(resolve, 200)); // Wait before retrying to reduce tight loop
 						} catch (error) {
 							console.error('Error playing audio:', error);
 						}
