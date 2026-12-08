@@ -8,6 +8,7 @@ import io
 import logging
 import mimetypes
 import os
+import threading
 import uuid
 import wave
 from fnmatch import fnmatch
@@ -81,6 +82,48 @@ AZURE_MAX_FILE_SIZE: int = AZURE_MAX_FILE_SIZE_MB * 1024 * 1024
 
 SPEECH_CACHE_DIR = CACHE_DIR / 'audio' / 'speech'
 SPEECH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# Round-robin cursor for OpenAI-compatible TTS upstreams. A single base URL that
+# points at a Kubernetes NodePort does not spread low-volume traffic evenly
+# (iptables picks an endpoint per connection: one deployment saw 97% of requests
+# land on one of three pods), so `audio.tts.openai.api_base_url` also accepts a
+# comma-separated list that is rotated per request.
+_tts_rr_index = 0
+_tts_rr_lock = threading.Lock()
+
+
+def _split_base_urls(raw) -> list[str]:
+    """Accept one URL or a comma-separated list, normalised and de-duplicated."""
+    if not isinstance(raw, str):
+        return []
+    urls: list[str] = []
+    for part in raw.split(','):
+        url = part.strip().rstrip('/')
+        if url and url not in urls:
+            urls.append(url)
+    return urls
+
+
+async def _tts_base_url_candidates() -> list[str]:
+    """Base URLs to try, in order, for one request: starts at the round-robin cursor."""
+    global _tts_rr_index
+
+    urls = _split_base_urls(await Config.get('audio.tts.openai.api_base_url'))
+    if len(urls) <= 1:
+        return urls
+
+    with _tts_rr_lock:
+        start = _tts_rr_index % len(urls)
+        _tts_rr_index = (start + 1) % len(urls)
+    return urls[start:] + urls[:start]
+
+
+async def _tts_primary_base_url() -> str:
+    """First configured TTS base URL, for metadata calls (models, voices) that need only one."""
+    urls = _split_base_urls(await Config.get('audio.tts.openai.api_base_url'))
+    return urls[0] if urls else ''
+
 
 TTS_CONFIG_KEYS = {
     'OPENAI_API_BASE_URL': 'audio.tts.openai.api_base_url',
@@ -434,27 +477,17 @@ async def _write_tts_cache(
         await f.write(JSONCodec.dumps(payload))
 
 
-async def _tts_openai(request, payload, file_path, file_body_path, user):
-    """Generate speech via an OpenAI-compatible TTS endpoint."""
-    payload['model'] = await Config.get('audio.tts.model')
-    if not payload.get('voice'):
-        payload['voice'] = await Config.get('audio.tts.voice')
-    payload = {**payload, **(await Config.get('audio.tts.openai.params') or {})}
-    api_key = await Config.get('audio.tts.openai.api_key')
-    api_base_url = await Config.get('audio.tts.openai.api_base_url')
+async def _tts_openai_post(base_url, payload, headers, file_path, file_body_path):
+    """POST one speech request to `base_url`, cache the audio and return it.
 
-    headers = {
-        'Content-Type': 'application/json',
-        'Authorization': f'Bearer {api_key}',
-    }
-    if ENABLE_FORWARD_USER_INFO_HEADERS:
-        headers = include_user_info_headers(headers, user)
-
+    On failure the upstream response (if any) is attached to the raised exception
+    as `tts_response`, so the caller can release it or report its error detail.
+    """
     r = None
     try:
         session = await get_session()
         r = await session.post(
-            url=f'{api_base_url}/audio/speech',
+            url=f'{base_url}/audio/speech',
             json=payload,
             headers=headers,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
@@ -477,8 +510,51 @@ async def _tts_openai(request, payload, file_path, file_body_path, user):
 
         return FileResponse(file_path)
     except Exception as exc:
-        log.exception(exc)
-        await _raise_tts_error(exc, r)
+        exc.tts_response = r
+        raise
+
+
+async def _tts_openai(request, payload, file_path, file_body_path, user):
+    """Generate speech via an OpenAI-compatible TTS endpoint."""
+    payload['model'] = await Config.get('audio.tts.model')
+    if not payload.get('voice'):
+        payload['voice'] = await Config.get('audio.tts.voice')
+    payload = {**payload, **(await Config.get('audio.tts.openai.params') or {})}
+    api_key = await Config.get('audio.tts.openai.api_key')
+
+    headers = {
+        'Content-Type': 'application/json',
+        'Authorization': f'Bearer {api_key}',
+    }
+    if ENABLE_FORWARD_USER_INFO_HEADERS:
+        headers = include_user_info_headers(headers, user)
+
+    candidates = await _tts_base_url_candidates()
+    if not candidates:
+        raise HTTPException(400, 'Configure an OpenAI-compatible TTS API base URL.')
+
+    last_exc: Exception | None = None
+    last_r = None
+    # Try each configured upstream once, starting at the round-robin cursor, so one
+    # dead node degrades to a slower request instead of a failed one. A 4xx is the
+    # request's fault, not the node's, so it is not retried elsewhere.
+    for candidate in candidates:
+        if last_r is not None:
+            # Free the connection held by the previous node's failed response.
+            last_r.release()
+        try:
+            return await _tts_openai_post(candidate, payload, headers, file_path, file_body_path)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            last_exc, last_r = exc, getattr(exc, 'tts_response', None)
+            if last_r is not None and 400 <= last_r.status < 500:
+                break
+            if len(candidates) > 1:
+                log.warning('TTS upstream %s failed: %s', candidate, type(exc).__name__)
+
+    log.error('TTS request failed on every configured upstream', exc_info=last_exc)
+    await _raise_tts_error(last_exc, last_r)
 
 
 async def _tts_openai_realtime(request, payload, file_path, file_body_path, user):
@@ -1558,7 +1634,7 @@ async def get_available_models(request: Request) -> list[dict]:
     _timeout = aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT_MODEL_LIST)
 
     if engine == 'openai':
-        base_url = await Config.get('audio.tts.openai.api_base_url')
+        base_url = await _tts_primary_base_url()
         if not base_url.startswith('https://api.openai.com'):
             session = await get_session()
             try:
@@ -1641,7 +1717,7 @@ async def get_available_voices(request) -> dict:
         }
 
     if engine == 'openai':
-        base_url = await Config.get('audio.tts.openai.api_base_url')
+        base_url = await _tts_primary_base_url()
         if not base_url.startswith('https://api.openai.com'):
             try:
                 session = await get_session()
