@@ -331,12 +331,10 @@
 		} else {
 			$audioQueue.setId(`${message.id}`);
 			$audioQueue.setPlaybackRate($settings.audio?.tts?.playbackRate ?? 1);
-			let synthesizing = true;
 			$audioQueue.onStopped = ({ event }) => {
-				if (event === 'empty-queue' && synthesizing) return;
-
 				speaking = false;
 				speakingIdx = undefined;
+				loadingSpeech = false;
 
 				if (event === 'error') {
 					speakAbort?.abort();
@@ -360,6 +358,24 @@
 			const voiceId = getVoiceId();
 			console.debug('Prepared message content for TTS', messageContentParts, 'voice:', voiceId);
 
+			// Chunks stream into the queue as they finish; the queue holds playback until
+			// its buffer is filled and waits (instead of stopping) if it ever runs dry.
+			// A sentence that fails to synthesize is skipped so the rest of the message
+			// is still spoken; only a message where nothing could be synthesized fails.
+			let enqueued = 0;
+			const enqueue = (url: string) => {
+				// A chunk that arrives after cancellation must not be queued, and its
+				// object URL has to be released or it leaks.
+				if (signal.aborted) {
+					if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+					return false;
+				}
+				$audioQueue.enqueue(url);
+				enqueued++;
+				loadingSpeech = false;
+				return true;
+			};
+
 			if ($settings.audio?.tts?.engine === 'browser-kokoro') {
 				if (!$TTSWorker) {
 					await TTSWorker.set(
@@ -373,50 +389,45 @@
 
 				for (const [, sentence] of messageContentParts.entries()) {
 					if (signal.aborted) return;
-					if (!speaking) break;
 
 					const url = await $TTSWorker
 						.generate({ text: sentence, voice: voiceId })
 						.catch((error) => {
 							console.error(error);
-							toast.error(`${error}`);
-							speaking = false;
-							loadingSpeech = false;
+							return null;
 						});
 
-					if (signal.aborted) return;
-
-					if (url && speaking) {
-						$audioQueue.enqueue(url);
-						loadingSpeech = false;
-					}
+					if (url && !enqueue(url)) return;
 				}
 			} else {
 				for (const [, sentence] of messageContentParts.entries()) {
 					if (signal.aborted) return;
-					if (!speaking) break;
 
-					const res = await synthesizeOpenAISpeech(localStorage.token, voiceId, sentence).catch(
-						(error) => {
-							console.error(error);
-							toast.error(`${error}`);
-							speaking = false;
-							loadingSpeech = false;
-						}
-					);
+					try {
+						const res = await synthesizeOpenAISpeech(localStorage.token, voiceId, sentence);
+						if (signal.aborted) return;
+						if (!res) continue;
 
-					if (signal.aborted) return;
-
-					if (res && speaking) {
 						const blob = await res.blob();
-						const url = URL.createObjectURL(blob);
-						$audioQueue.enqueue(url);
-						loadingSpeech = false;
+						if (!blob.size) continue;
+
+						if (!enqueue(URL.createObjectURL(blob))) return;
+					} catch (error) {
+						console.error(error);
 					}
 				}
 			}
 
-			synthesizing = false;
+			if (signal.aborted) return;
+
+			if (enqueued === 0) {
+				toast.error($i18n.t('Audio playback failed'));
+				speaking = false;
+				loadingSpeech = false;
+				return;
+			}
+
+			$audioQueue?.markProducerDone();
 		}
 	};
 
@@ -1229,12 +1240,10 @@
 												? 'visible'
 												: 'hover-reveal'} inline-flex size-7 shrink-0 items-center justify-center p-1.5 hover:bg-base-1000/5 dark:hover:bg-base-0/5 rounded-lg dark:hover:text-base-400 hover:text-base-600 transition"
 											on:click={() => {
-												if (!loadingSpeech) {
-													if (speaking) {
-														stopAudio();
-													} else {
-														speak();
-													}
+												if (loadingSpeech || speaking) {
+													stopAudio();
+												} else {
+													speak();
 												}
 											}}
 										>
