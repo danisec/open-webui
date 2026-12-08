@@ -1,6 +1,7 @@
 """Shared routing helpers for admin-configured terminal servers."""
 
 import asyncio
+import base64
 import hashlib
 import logging
 import ntpath
@@ -86,6 +87,15 @@ def automation_machine_of(data) -> dict:
 
 MACHINE_CHAT_UPLOAD_MODES = {'default', 'filesystem'}
 MAX_AGENTS_MD_BYTES = 32 * 1024
+MACHINE_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+MACHINE_IMAGE_CONTENT_TYPES = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.bmp': 'image/bmp',
+}
 
 log = logging.getLogger(__name__)
 
@@ -892,6 +902,53 @@ async def get_machine_file(request, user, metadata: dict, path: str, *, max_byte
                     raise ValueError(f'File exceeds the {max_bytes}-byte limit.')
                 data.extend(chunk)
     return bytes(data)
+
+
+def _is_image_data(data: bytes, content_type: str) -> bool:
+    """Whether the bytes start like the image type their extension claims."""
+    if content_type == 'image/png':
+        return data.startswith(b'\x89PNG\r\n\x1a\n')
+    if content_type == 'image/jpeg':
+        return data.startswith(b'\xff\xd8\xff')
+    if content_type == 'image/gif':
+        return data.startswith((b'GIF87a', b'GIF89a'))
+    if content_type == 'image/webp':
+        return data[:4] == b'RIFF' and data[8:12] == b'WEBP'
+    if content_type == 'image/bmp':
+        return data.startswith(b'BM')
+    return False
+
+
+async def get_machine_image_data_uri(request, user, metadata: dict, path: str) -> str | None:
+    """Inline an image from the user's machine workspace as a data URI, or None.
+
+    For files attached with chat_uploads=filesystem, which exist only on the
+    machine, so a vision model can see them. Only paths under the machine
+    user's home or the chat folder's directory are read, through the same
+    authorized connection the machine tools use, and only when the bytes are
+    the image the extension claims. Never raises.
+    """
+    if not ENABLE_TOOL_SERVERS or not isinstance(path, str) or not (metadata or {}).get('machine_id'):
+        return None
+    normalized = posixpath.normpath(path)
+    content_type = MACHINE_IMAGE_CONTENT_TYPES.get(posixpath.splitext(normalized)[1].lower())
+    if not posixpath.isabs(normalized) or not content_type:
+        return None
+
+    try:
+        cwd = await get_machine_json(request, user, metadata, '/files/cwd')
+        roots = [cwd.get('home') if isinstance(cwd, dict) else None, await get_chat_folder_directory(metadata)]
+        roots = [posixpath.normpath(root) for root in roots if isinstance(root, str) and posixpath.isabs(root)]
+        if not any(normalized != root and posixpath.commonpath([root, normalized]) == root for root in roots):
+            return None
+
+        data = await get_machine_file(request, user, metadata, normalized, max_bytes=MACHINE_IMAGE_MAX_BYTES)
+        if not _is_image_data(data, content_type):
+            return None
+        return f'data:{content_type};base64,{base64.b64encode(data).decode("utf-8")}'
+    except Exception as error:
+        log.debug('Machine image read failed (%s): %s', normalized, type(error).__name__)
+        return None
 
 
 async def get_chat_folder_directory(metadata: dict) -> str | None:
